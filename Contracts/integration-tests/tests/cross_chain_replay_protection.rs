@@ -342,3 +342,129 @@ fn test_cross_chain_fee_and_messaging_independent_state() {
     assert_eq!(router_accounting.total_collected, 0);
     assert_eq!(router_accounting.total_distributed, 0);
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// StellaraBridge: replay protection (CT-31) and destination binding (CT-32)
+// ─────────────────────────────────────────────────────────────────────────────
+
+use cross_chain_router::bridge::{BridgeError, StellaraBridge, StellaraBridgeClient};
+
+const LOCAL_CHAIN: u32 = 7;
+const OTHER_CHAIN: u32 = 8;
+const SOURCE_CHAIN: u32 = 1;
+
+fn setup_bridge(env: &Env, chain_id: u32) -> StellaraBridgeClient<'_> {
+    let contract_id = env.register_contract(None, StellaraBridge);
+    let client = StellaraBridgeClient::new(env, &contract_id);
+    let admin = existing_address(env);
+    let fee_collector = existing_address(env);
+    client.initialize(&admin, &fee_collector, &1u32, &chain_id);
+    client.add_validator(&existing_address(env));
+    client
+}
+
+fn one_signature(env: &Env) -> Vec<BytesN<64>> {
+    let mut sigs = Vec::new(env);
+    sigs.push_back(BytesN::from_array(env, &[9u8; 64]));
+    sigs
+}
+
+#[test]
+fn test_bridge_withdraw_replay_rejected() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let bridge = setup_bridge(&env, LOCAL_CHAIN);
+
+    let to = existing_address(&env);
+    let asset = existing_address(&env);
+    let sigs = one_signature(&env);
+
+    let id = bridge.withdraw(&to, &asset, &500i128, &SOURCE_CHAIN, &LOCAL_CHAIN, &42u64, &sigs);
+    assert!(bridge.is_message_consumed(&id));
+
+    // Identical resubmission is rejected up front with MessageAlreadyProcessed,
+    // before the destination action runs.
+    let replay = bridge.try_withdraw(&to, &asset, &500i128, &SOURCE_CHAIN, &LOCAL_CHAIN, &42u64, &sigs);
+    assert_eq!(
+        replay.err().unwrap().unwrap(),
+        soroban_sdk::Error::from_contract_error(BridgeError::MessageAlreadyProcessed as u32),
+        "replayed message must be rejected as already processed"
+    );
+}
+
+#[test]
+fn test_bridge_reused_nonce_rejected_even_with_different_payload() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let bridge = setup_bridge(&env, LOCAL_CHAIN);
+
+    let to = existing_address(&env);
+    let asset = existing_address(&env);
+    let sigs = one_signature(&env);
+
+    bridge.withdraw(&to, &asset, &500i128, &SOURCE_CHAIN, &LOCAL_CHAIN, &43u64, &sigs);
+    let replay = bridge.try_withdraw(&to, &asset, &999i128, &SOURCE_CHAIN, &LOCAL_CHAIN, &43u64, &sigs);
+    assert!(replay.is_err(), "a consumed source nonce cannot be reused");
+}
+
+#[test]
+fn test_bridge_distinct_messages_accepted() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let bridge = setup_bridge(&env, LOCAL_CHAIN);
+
+    let to = existing_address(&env);
+    let asset = existing_address(&env);
+    let sigs = one_signature(&env);
+
+    let a = bridge.withdraw(&to, &asset, &500i128, &SOURCE_CHAIN, &LOCAL_CHAIN, &44u64, &sigs);
+    let b = bridge.withdraw(&to, &asset, &500i128, &SOURCE_CHAIN, &LOCAL_CHAIN, &45u64, &sigs);
+    assert_ne!(a, b);
+    assert!(bridge.is_message_consumed(&a));
+    assert!(bridge.is_message_consumed(&b));
+}
+
+#[test]
+fn test_bridge_rejects_message_for_other_destination() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let bridge = setup_bridge(&env, LOCAL_CHAIN);
+
+    let to = existing_address(&env);
+    let asset = existing_address(&env);
+    let sigs = one_signature(&env);
+
+    // A message signed for OTHER_CHAIN must not execute on LOCAL_CHAIN.
+    let res = bridge.try_withdraw(&to, &asset, &500i128, &SOURCE_CHAIN, &OTHER_CHAIN, &46u64, &sigs);
+    assert_eq!(
+        res.err().unwrap().unwrap(),
+        soroban_sdk::Error::from_contract_error(BridgeError::WrongDestination as u32),
+        "message addressed to another network must be rejected"
+    );
+}
+
+#[test]
+fn test_bridge_message_hash_bound_to_destination_domain() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let local = setup_bridge(&env, LOCAL_CHAIN);
+    let remote = setup_bridge(&env, OTHER_CHAIN);
+
+    let to = existing_address(&env);
+    let asset = existing_address(&env);
+
+    // Same transfer, different destination chain => different signed hash.
+    let h_local = local.compute_withdrawal_hash(&to, &asset, &500i128, &SOURCE_CHAIN, &LOCAL_CHAIN, &47u64);
+    let h_other = local.compute_withdrawal_hash(&to, &asset, &500i128, &SOURCE_CHAIN, &OTHER_CHAIN, &47u64);
+    assert_ne!(h_local, h_other);
+
+    // Same destination chain id but a different bridge deployment => different hash.
+    let h_remote = remote.compute_withdrawal_hash(&to, &asset, &500i128, &SOURCE_CHAIN, &LOCAL_CHAIN, &47u64);
+    assert_ne!(h_local, h_remote);
+
+    // A message consumed on one network does not mark it consumed on another.
+    let sigs = one_signature(&env);
+    let id = local.withdraw(&to, &asset, &500i128, &SOURCE_CHAIN, &LOCAL_CHAIN, &47u64, &sigs);
+    assert!(local.is_message_consumed(&id));
+    assert!(!remote.is_message_consumed(&id));
+}

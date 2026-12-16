@@ -35,6 +35,8 @@ pub enum InsuranceDataKey {
     LiquidityProvider(Address),
     /// List of policy IDs owned by a holder (Address → Vec<u64>)
     PolicyIdsByHolder(Address),
+    /// Settlement marker: set once a policy's trigger payout has been paid
+    PayoutSettled(u64),
 }
 
 // =============================================================================
@@ -165,6 +167,22 @@ impl InsuranceStorage {
                 .persistent()
                 .set(&InsuranceDataKey::Policy(policy_id), &policy);
         }
+    }
+
+    // ── Payout settlement (persistent) ────────────────────────────────────────
+
+    /// Whether the trigger payout for `policy_id` has already been settled.
+    pub fn is_payout_settled(env: &Env, policy_id: u64) -> bool {
+        env.storage()
+            .persistent()
+            .has(&InsuranceDataKey::PayoutSettled(policy_id))
+    }
+
+    /// Record that the trigger payout for `policy_id` has been settled.
+    pub fn mark_payout_settled(env: &Env, policy_id: u64) {
+        env.storage()
+            .persistent()
+            .set(&InsuranceDataKey::PayoutSettled(policy_id), &true);
     }
 
     // ── Holder index (persistent) ─────────────────────────────────────────────

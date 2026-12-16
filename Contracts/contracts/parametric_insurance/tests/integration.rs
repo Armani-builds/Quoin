@@ -585,3 +585,85 @@ fn multiple_policies_track_independently() {
     assert_eq!(pool.reserved_liquidity, 25_000);
     assert_eq!(pool.total_payouts, 10_000);
 }
+
+// =============================================================================
+// Payout idempotency (CT-36)
+// =============================================================================
+
+fn triggered_policy(ctx: &Ctx, feed_name: &str) -> u64 {
+    let c = ParametricInsuranceContractClient::new(&ctx.env, &ctx.contract);
+    c.deposit_liquidity(&ctx.lp, &50_000i128).unwrap();
+
+    let feed = Symbol::new(&ctx.env, feed_name);
+    let id = c
+        .create_policy(
+            &ctx.alice,
+            &PolicyType::Weather,
+            &feed,
+            &200i128,
+            &TriggerCondition::GreaterThan,
+            &20_000i128,
+            &2_000i128,
+            &86_400u64,
+        )
+        .unwrap();
+
+    MockOracleClient::new(&ctx.env, &ctx.oracle)
+        .set_price(&feed, &250i128, &ctx.env.ledger().timestamp());
+
+    id
+}
+
+#[test]
+fn duplicate_settlement_is_rejected_and_pays_once() {
+    let ctx = setup();
+    let c = ParametricInsuranceContractClient::new(&ctx.env, &ctx.contract);
+    let id = triggered_policy(&ctx, "RAIN_DUP");
+
+    let before = balance(&ctx.env, &ctx.pool_token, &ctx.alice);
+    assert!(!c.is_payout_settled(&id));
+
+    assert!(c.check_trigger(&id).unwrap());
+    assert!(c.is_payout_settled(&id));
+
+    // Second settlement of the same trigger must be rejected.
+    assert_eq!(
+        c.try_check_trigger(&id),
+        Err(Ok(InsuranceError::AlreadyClaimed))
+    );
+
+    let after = balance(&ctx.env, &ctx.pool_token, &ctx.alice);
+    assert_eq!(after - before, 20_000, "payout must be made exactly once");
+
+    let pool = c.get_pool_stats();
+    assert_eq!(pool.total_payouts, 20_000);
+    assert_eq!(pool.active_policies, 0);
+}
+
+#[test]
+fn retried_settlement_does_not_change_pool_accounting() {
+    let ctx = setup();
+    let c = ParametricInsuranceContractClient::new(&ctx.env, &ctx.contract);
+    let id = triggered_policy(&ctx, "RAIN_RETRY");
+
+    assert!(c.check_trigger(&id).unwrap());
+    let pool_after_first = c.get_pool_stats();
+    let contract_after_first = balance(&ctx.env, &ctx.pool_token, &ctx.contract);
+
+    // A keeper retrying the settlement several times (e.g. after a timeout)
+    // must never trigger another transfer or accounting change.
+    for _ in 0..3 {
+        assert!(c.try_check_trigger(&id).is_err());
+    }
+
+    let pool = c.get_pool_stats();
+    assert_eq!(pool.total_payouts, pool_after_first.total_payouts);
+    assert_eq!(pool.total_liquidity, pool_after_first.total_liquidity);
+    assert_eq!(pool.reserved_liquidity, pool_after_first.reserved_liquidity);
+    assert_eq!(pool.active_policies, pool_after_first.active_policies);
+    assert_eq!(
+        balance(&ctx.env, &ctx.pool_token, &ctx.contract),
+        contract_after_first
+    );
+    assert_eq!(c.get_policy(&id).unwrap().status, PolicyStatus::Claimed);
+}
