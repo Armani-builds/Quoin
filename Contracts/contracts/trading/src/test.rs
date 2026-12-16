@@ -1041,3 +1041,40 @@ fn test_fok_order_executes_when_fully_fillable() {
     assert_eq!(stats.total_trades, 4);
     assert_eq!(stats.total_volume, 2_000);
 }
+
+#[test]
+fn test_risk_limits_are_inclusive_at_the_boundary() {
+    let env = Env::default();
+    env.ledger().with_mut(|li| li.timestamp = 1000);
+    env.mock_all_auths();
+    let (client, _admin, _approver, _executor) = setup_contract(&env);
+    let trader = Address::generate(&env);
+
+    env.as_contract(&client.address, || {
+        // Basic tier: trade 100_000, position 1_000_000, daily volume 5_000_000.
+        assert!(RiskManager::check_trade_size(&env, &trader, 100_000));
+        assert!(!RiskManager::check_trade_size(&env, &trader, 100_001));
+        assert!(RiskManager::check_position_limit(&env, &trader, 1_000_000));
+        assert!(!RiskManager::check_position_limit(&env, &trader, 1_000_001));
+        assert!(RiskManager::check_position_limit(&env, &trader, -1_000_000));
+        assert!(!RiskManager::check_position_limit(&env, &trader, -1_000_001));
+        assert!(RiskManager::check_daily_volume(&env, &trader, 5_000_000));
+        assert!(!RiskManager::check_daily_volume(&env, &trader, 5_000_001));
+    });
+}
+
+#[test]
+fn test_repeated_sells_cannot_exceed_the_short_limit() {
+    let env = Env::default();
+    env.ledger().with_mut(|li| li.timestamp = 1000);
+    env.mock_all_auths();
+    let (client, _admin, _approver, _executor) = setup_contract(&env);
+    let trader = Address::generate(&env);
+
+    env.as_contract(&client.address, || {
+        RiskManager::update_position_size(&env, &trader, -999_999);
+        assert!(RiskManager::check_position_limit(&env, &trader, -1));
+        assert!(!RiskManager::check_position_limit(&env, &trader, -2));
+        assert!(RiskManager::check_position_limit(&env, &trader, 500));
+    });
+}
