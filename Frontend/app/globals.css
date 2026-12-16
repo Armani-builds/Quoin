@@ -43,3 +43,9 @@ dialog,
   outline: 2px solid #67e8f9;
   outline-offset: 3px;
 }
+
+/* Long Stellar keys wrap instead of overflowing narrow screens. */
+.wallet-key {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}

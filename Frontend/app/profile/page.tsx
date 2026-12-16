@@ -12,6 +12,7 @@ import {
   type User,
   type Wallet,
 } from "../lib/auth";
+import { formatDate, formatDateTime } from "../lib/format";
 
 /**
  * Returns a non-empty display name for a user. Falls back to "U" so the
@@ -60,6 +61,36 @@ function UserAvatar({ user }: { user: User }) {
     >
       {initial}
     </div>
+  );
+}
+
+function CopyKeyButton({ publicKey }: { publicKey: string }) {
+  const [status, setStatus] = useState("");
+
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(publicKey);
+      setStatus("Copied");
+    } catch {
+      setStatus("Copy failed");
+    }
+    setTimeout(() => setStatus(""), 2000);
+  };
+
+  return (
+    <span className="flex items-center gap-2">
+      <button
+        type="button"
+        onClick={() => void copy()}
+        aria-label={`Copy public key ending in ${publicKey.slice(-4)}`}
+        className="rounded border border-white/20 px-2 py-0.5 text-xs text-white/70 hover:text-white"
+      >
+        Copy
+      </button>
+      <span role="status" className="text-xs text-green-400">
+        {status}
+      </span>
+    </span>
   );
 }
 
@@ -208,7 +239,7 @@ export default function ProfilePage() {
                   <dt className="text-xs uppercase text-white/50">
                     Member since
                   </dt>
-                  <dd>{new Date(user.createdAt).toLocaleDateString()}</dd>
+                  <dd>{formatDate(user.createdAt)}</dd>
                   <dt className="text-xs uppercase text-white/50">Email</dt>
                   <dd>{user.email ?? "-"}</dd>
                   <dt className="text-xs uppercase text-white/50">Username</dt>
@@ -228,10 +259,14 @@ export default function ProfilePage() {
                       key={wallet.id}
                       className="rounded-xl border border-white/10 bg-black/50 p-3 text-sm"
                     >
-                      <div className="flex justify-between items-center mb-1">
-                        <span className="font-mono text-xs text-cyan-300">
+                      <div className="flex flex-wrap justify-between items-center gap-2 mb-1">
+                        <span
+                          className="wallet-key font-mono text-xs text-cyan-300"
+                          aria-label={`${wallet.isPrimary ? "Primary wallet" : "Wallet"} public key ${wallet.publicKey}`}
+                        >
                           {wallet.publicKey}
                         </span>
+                        <CopyKeyButton publicKey={wallet.publicKey} />
                         {wallet.isPrimary && (
                           <span className="text-xs bg-green-500/20 text-green-400 px-2 py-0.5 rounded">
                             Primary
@@ -241,9 +276,7 @@ export default function ProfilePage() {
                       <div className="flex items-center gap-2 text-xs text-white/50">
                         <span>Last used:</span>
                         <span className="truncate">
-                          {wallet.lastUsed
-                            ? new Date(wallet.lastUsed).toLocaleString()
-                            : "-"}
+                          {formatDateTime(wallet.lastUsed)}
                         </span>
                       </div>
                     </div>

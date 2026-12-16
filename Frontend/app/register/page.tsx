@@ -2,17 +2,22 @@
 
 import { useState } from "react";
 import Navbar from "../components/Navbar";
-import { API_BASE_URL } from "../lib/auth";
+import {
+  API_BASE_URL,
+  isValidStellarPublicKey,
+  normalizeRegistration,
+  serverFieldErrors,
+} from "../lib/auth";
 
-const STELLAR_KEY = /^G[A-Z0-9]{55}$/;
 const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 const USERNAME = /^[A-Za-z0-9_]{3,32}$/;
 
 type Fields = { username: string; email: string; publicKey: string };
 type Errors = Partial<Record<keyof Fields, string>>;
 
-/** Pure validation so every rule lives in one place. Mirrors the backend DTO for publicKey. */
-function validate({ username, email, publicKey }: Fields): Errors {
+/** Pure validation so every rule lives in one place. */
+function validate(raw: Fields): Errors {
+  const { username, email, publicKey } = normalizeRegistration(raw);
   const errors: Errors = {};
   if (!username.trim()) errors.username = "Username is required.";
   else if (!USERNAME.test(username.trim()))
@@ -22,9 +27,9 @@ function validate({ username, email, publicKey }: Fields): Errors {
   else if (!EMAIL.test(email.trim())) errors.email = "Enter a valid email address.";
 
   if (!publicKey.trim()) errors.publicKey = "Stellar public key is required.";
-  else if (!STELLAR_KEY.test(publicKey.trim()))
+  else if (!isValidStellarPublicKey(publicKey))
     errors.publicKey =
-      "Must start with G and be 56 characters (letters A-Z and digits).";
+      "Not a valid Stellar public key. Check for a mistyped or missing character.";
   return errors;
 }
 
@@ -64,13 +69,24 @@ export default function RegisterPage() {
       const res = await fetch(`${API_BASE_URL}/auth/nonce`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ publicKey: values.publicKey.trim() }),
+        // The nonce endpoint accepts only publicKey and rejects extra fields.
+        body: JSON.stringify({
+          publicKey: normalizeRegistration(values).publicKey,
+        }),
       });
       const body = (await res.json()) as {
         message?: string;
+        details?: unknown;
         data?: { message?: string; nonce?: string };
       };
-      if (!res.ok) throw new Error(body.message || `Request failed (${res.status})`);
+      if (!res.ok) {
+        const fieldErrors = serverFieldErrors(body);
+        if (Object.keys(fieldErrors).length > 0) {
+          setErrors(fieldErrors);
+          return;
+        }
+        throw new Error(body.message || `Request failed (${res.status})`);
+      }
       setNonceMessage(body.data?.message ?? body.data?.nonce ?? "Nonce issued.");
     } catch (err) {
       setServerError(err instanceof Error ? err.message : "Registration failed.");

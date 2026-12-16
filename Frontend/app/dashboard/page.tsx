@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import Navbar from "../components/Navbar";
 import { fetchCurrentUser, getToken, removeToken, type User } from "../lib/auth";
+import { formatDateTime } from "../lib/format";
 
 /** How often the dashboard re-fetches while the tab is visible. */
 const REFRESH_INTERVAL_MS = 10_000;
@@ -114,7 +115,7 @@ export default function DashboardPage() {
           <div className="flex items-center gap-3 text-xs text-white/60">
             <span aria-live="polite">
               {lastUpdated
-                ? `Updated ${lastUpdated.toLocaleTimeString()}`
+                ? `Updated ${formatDateTime(lastUpdated)}`
                 : "Not yet updated"}
             </span>
             <button
@@ -223,5 +224,5 @@ function latestWalletUse(user: User): string | null {
   const times = (user.wallets ?? [])
     .map((w) => (w.lastUsed ? new Date(w.lastUsed).getTime() : 0))
     .filter((t) => t > 0);
-  return times.length ? new Date(Math.max(...times)).toLocaleString() : null;
+  return times.length ? formatDateTime(Math.max(...times)) : null;
 }
