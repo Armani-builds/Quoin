@@ -34,6 +34,19 @@ dialog,
   max-height: calc(100vh - 2rem);
   height: fit-content;
   width: fit-content;
+}
+
+/*
+ * Submission controls: while a form has a request in flight (aria-busy) its
+ * submit control shows progress rather than the generic "not-allowed" cursor,
+ * so a disabled-because-pending button reads differently from an invalid one.
+ */
+form[aria-busy="true"] button[type="submit"],
+button[aria-busy="true"],
+button[aria-busy="true"]:disabled {
+  cursor: progress;
+}
+
 ::selection {
   background: rgb(59 59 240 / 45%);
   color: var(--foreground);
