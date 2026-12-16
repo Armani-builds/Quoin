@@ -4,6 +4,10 @@ import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import Navbar from "../components/Navbar";
 import {
+  API_BASE_URL,
+  isValidStellarPublicKey,
+  normalizeRegistration,
+  serverFieldErrors,
   classifyAuthError,
   describeAuthError,
   requestNonce,
@@ -12,7 +16,6 @@ import {
   type NonceChallenge,
 } from "../lib/auth";
 
-const STELLAR_KEY = /^G[A-Z0-9]{55}$/;
 const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 const USERNAME = /^[A-Za-z0-9_]{3,32}$/;
 const BASE64 = /^[A-Za-z0-9+/]+={0,2}$/;
@@ -32,8 +35,9 @@ type Phase = "idle" | "requesting" | "challenge" | "verifying" | "done";
 
 const FIELD_ORDER: FieldKey[] = ["username", "email", "publicKey"];
 
-/** Pure validation so every rule lives in one place. Mirrors the backend DTO for publicKey. */
-function validate({ username, email, publicKey }: Fields): Errors {
+/** Pure validation so every rule lives in one place. */
+function validate(raw: Fields): Errors {
+  const { username, email, publicKey } = normalizeRegistration(raw);
   const errors: Errors = {};
   if (!username.trim()) errors.username = "Username is required.";
   else if (!USERNAME.test(username.trim()))
@@ -43,9 +47,9 @@ function validate({ username, email, publicKey }: Fields): Errors {
   else if (!EMAIL.test(email.trim())) errors.email = "Enter a valid email address.";
 
   if (!publicKey.trim()) errors.publicKey = "Stellar public key is required.";
-  else if (!STELLAR_KEY.test(publicKey.trim()))
+  else if (!isValidStellarPublicKey(publicKey))
     errors.publicKey =
-      "Must start with G and be 56 characters (letters A-Z and digits).";
+      "Not a valid Stellar public key. Check for a mistyped or missing character.";
   return errors;
 }
 
@@ -203,6 +207,28 @@ export default function RegisterPage() {
     setPhase("requesting");
     const { id, signal } = startRequest();
     try {
+      const res = await fetch(`${API_BASE_URL}/auth/nonce`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        // The nonce endpoint accepts only publicKey and rejects extra fields.
+        body: JSON.stringify({
+          publicKey: normalizeRegistration(values).publicKey,
+        }),
+      });
+      const body = (await res.json()) as {
+        message?: string;
+        details?: unknown;
+        data?: { message?: string; nonce?: string };
+      };
+      if (!res.ok) {
+        const fieldErrors = serverFieldErrors(body);
+        if (Object.keys(fieldErrors).length > 0) {
+          setErrors(fieldErrors);
+          return;
+        }
+        throw new Error(body.message || `Request failed (${res.status})`);
+      }
+      setNonceMessage(body.data?.message ?? body.data?.nonce ?? "Nonce issued.");
       const issued = await requestNonce(values.publicKey.trim(), signal);
       if (!isCurrent(id)) return;
       setChallenge(issued);
