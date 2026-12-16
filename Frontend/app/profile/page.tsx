@@ -70,26 +70,33 @@ export default function ProfilePage() {
   const [error, setError] = useState<string | null>(null);
   const [newToken, setNewToken] = useState("");
   const hydratedRef = useRef(false);
+  // Set synchronously so a double-click / repeated Enter can't start a second
+  // sign-in before the `isLoading` re-render disables the button.
+  const inFlightRef = useRef(false);
+  const tokenInputRef = useRef<HTMLInputElement | null>(null);
 
-  const loadUser = useCallback(
-    async (tokenValue: string) => {
-      setIsLoading(true);
-      setError(null);
-      try {
-        const current = await fetchCurrentUser(tokenValue);
-        setUser(current);
-      } catch (err) {
-        setError(
-          err instanceof Error ? err.message : "Failed to load user profile",
-        );
-        setUser(null);
-        removeToken();
-      } finally {
-        setIsLoading(false);
-      }
-    },
-    [removeToken],
-  );
+  const loadUser = useCallback(async (tokenValue: string) => {
+    if (inFlightRef.current) return false;
+    inFlightRef.current = true;
+    setIsLoading(true);
+    setError(null);
+    try {
+      const current = await fetchCurrentUser(tokenValue);
+      setUser(current);
+      return true;
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : "Failed to load user profile",
+      );
+      setUser(null);
+      removeToken();
+      return false;
+    } finally {
+      // Always release the guard so a failed attempt can be retried.
+      inFlightRef.current = false;
+      setIsLoading(false);
+    }
+  }, []);
 
   useEffect(() => {
     if (hydratedRef.current) return;
@@ -105,10 +112,20 @@ export default function ProfilePage() {
 
   const handleLogin = async (event: React.FormEvent) => {
     event.preventDefault();
+    if (inFlightRef.current) return;
     const value = newToken.trim();
-    if (!value) return;
+    if (!value) {
+      tokenInputRef.current?.focus();
+      return;
+    }
     setToken(value);
-    await loadUser(value);
+    const ok = await loadUser(value);
+    if (!ok) {
+      // Leave the entered token in place and return focus to it so the user
+      // can correct it and submit again.
+      tokenInputRef.current?.focus();
+      tokenInputRef.current?.select();
+    }
   };
 
   const handleLogout = () => {
@@ -132,8 +149,12 @@ export default function ProfilePage() {
         )}
 
         {!isLoading && error && !user && (
-          <div className="rounded-2xl border border-red-500/30 bg-red-500/10 px-6 py-4 text-red-300 mb-6">
-            {error}
+          <div
+            id="profile-login-error"
+            role="alert"
+            className="rounded-2xl border border-red-500/30 bg-red-500/10 px-6 py-4 text-red-300 mb-6"
+          >
+            {error} You can correct the token and try again.
           </div>
         )}
 
@@ -152,11 +173,22 @@ export default function ProfilePage() {
             </p>
             <form
               onSubmit={handleLogin}
+              aria-busy={isLoading}
               className="flex flex-col gap-3 md:flex-row md:gap-4"
             >
+              <label htmlFor="access-token" className="sr-only">
+                Access token
+              </label>
               <input
+                ref={tokenInputRef}
+                id="access-token"
                 type="text"
                 value={newToken}
+                readOnly={isLoading}
+                autoComplete="off"
+                spellCheck={false}
+                aria-invalid={error && !user ? true : undefined}
+                aria-describedby={error && !user ? "profile-login-error" : undefined}
                 onChange={(event) => setNewToken(event.target.value)}
                 placeholder="Paste access token..."
                 className="flex-1 mt-2 w-full rounded-2xl border border-white/10 bg-black/50 px-4 py-3 text-sm outline-none placeholder:text-white/30 focus:border-cyan-400/40"
@@ -164,6 +196,7 @@ export default function ProfilePage() {
               <button
                 type="submit"
                 disabled={isLoading}
+                aria-busy={isLoading}
                 className="rounded-full bg-cyan-300 px-6 py-3 text-sm font-semibold text-black transition hover:bg-cyan-200 disabled:opacity-60 disabled:cursor-not-allowed"
               >
                 {isLoading ? "Signing in..." : "Sign in"}
