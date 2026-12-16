@@ -367,3 +367,143 @@ fn test_shared_governance_module_across_contracts() {
     assert_eq!(trade_status, ProposalStatus::Approved);
     assert_eq!(msg_status, ProposalStatus::Approved);
 }
+// ─────────────────────────────────────────────────────────────────────────────
+// CT-34: identity-hub controller rotation (with did-registry)
+// ─────────────────────────────────────────────────────────────────────────────
+
+mod identity_controller {
+    use did_registry::{DIDRegistryContract, DIDRegistryContractClient};
+    use identity_hub::{IdentityHubContract, IdentityHubContractClient, IdentityHubError};
+    use soroban_sdk::{
+        testutils::{Address as _, MockAuth, MockAuthInvoke},
+        Address, Env, IntoVal, Symbol, Vec,
+    };
+
+    struct Ctx<'a> {
+        env: Env,
+        hub: IdentityHubContractClient<'a>,
+        hub_id: Symbol,
+        owner: Address,
+    }
+
+    /// Register a DID for `owner` in the DID registry, then create an
+    /// identity hub for that DID controlled by `owner`.
+    fn setup<'a>() -> Ctx<'a> {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let admin = Address::generate(&env);
+        let executor = Address::generate(&env);
+
+        let registry_id = env.register_contract(None, DIDRegistryContract);
+        let registry = DIDRegistryContractClient::new(&env, &registry_id);
+        registry.initialize(&admin, &Vec::new(&env), &executor);
+
+        let hub_contract = env.register_contract(None, IdentityHubContract);
+        let hub = IdentityHubContractClient::new(&env, &hub_contract);
+        hub.initialize(&admin, &Vec::new(&env), &executor);
+
+        let owner = Address::generate(&env);
+        let did = registry.create_stellar_did(&admin, &owner, &Vec::new(&env), &Vec::new(&env));
+        let hub_id = hub.create_hub(&owner, &did);
+
+        Ctx { env, hub, hub_id, owner }
+    }
+
+    #[test]
+    fn controller_defaults_to_hub_creator() {
+        let ctx = setup();
+        assert_eq!(ctx.hub.get_controller(&ctx.hub_id), ctx.owner);
+    }
+
+    #[test]
+    fn authorized_rotation_updates_controller() {
+        let ctx = setup();
+        let next = Address::generate(&ctx.env);
+
+        ctx.hub.rotate_controller(&ctx.owner, &ctx.hub_id, &next);
+        assert_eq!(ctx.hub.get_controller(&ctx.hub_id), next);
+
+        // The previous controller has lost control.
+        let other = Address::generate(&ctx.env);
+        assert_eq!(
+            ctx.hub.try_rotate_controller(&ctx.owner, &ctx.hub_id, &other),
+            Err(Ok(IdentityHubError::Unauthorized))
+        );
+        assert_eq!(ctx.hub.get_controller(&ctx.hub_id), next);
+    }
+
+    #[test]
+    fn non_controller_rotation_rejected_and_previous_controller_kept() {
+        let ctx = setup();
+        let attacker = Address::generate(&ctx.env);
+
+        assert_eq!(
+            ctx.hub.try_rotate_controller(&attacker, &ctx.hub_id, &attacker),
+            Err(Ok(IdentityHubError::Unauthorized))
+        );
+        assert_eq!(ctx.hub.get_controller(&ctx.hub_id), ctx.owner);
+    }
+
+    #[test]
+    fn rotation_to_same_controller_rejected() {
+        let ctx = setup();
+        assert_eq!(
+            ctx.hub.try_rotate_controller(&ctx.owner, &ctx.hub_id, &ctx.owner),
+            Err(Ok(IdentityHubError::InvalidController))
+        );
+        assert_eq!(ctx.hub.get_controller(&ctx.hub_id), ctx.owner);
+    }
+
+    #[test]
+    fn rotation_unknown_hub_rejected() {
+        let ctx = setup();
+        let next = Address::generate(&ctx.env);
+        assert_eq!(
+            ctx.hub.try_rotate_controller(&ctx.owner, &Symbol::new(&ctx.env, "nohub"), &next),
+            Err(Ok(IdentityHubError::HubNotFound))
+        );
+    }
+
+    #[test]
+    fn rotation_without_controller_signature_rejected() {
+        let ctx = setup();
+        let next = Address::generate(&ctx.env);
+
+        // Only the *new* controller signs; the current controller does not.
+        ctx.env.mock_auths(&[MockAuth {
+            address: &next,
+            invoke: &MockAuthInvoke {
+                contract: &ctx.hub.address,
+                fn_name: "rotate_controller",
+                args: (ctx.owner.clone(), ctx.hub_id.clone(), next.clone()).into_val(&ctx.env),
+                sub_invokes: &[],
+            },
+        }]);
+        assert!(ctx.hub.try_rotate_controller(&ctx.owner, &ctx.hub_id, &next).is_err());
+
+        ctx.env.mock_all_auths();
+        assert_eq!(ctx.hub.get_controller(&ctx.hub_id), ctx.owner);
+    }
+
+    #[test]
+    fn rotation_without_new_controller_signature_rejected() {
+        let ctx = setup();
+        let next = Address::generate(&ctx.env);
+
+        // Only the current controller signs; the new controller does not accept.
+        ctx.env.mock_auths(&[MockAuth {
+            address: &ctx.owner,
+            invoke: &MockAuthInvoke {
+                contract: &ctx.hub.address,
+                fn_name: "rotate_controller",
+                args: (ctx.owner.clone(), ctx.hub_id.clone(), next.clone()).into_val(&ctx.env),
+                sub_invokes: &[],
+            },
+        }]);
+        assert!(ctx.hub.try_rotate_controller(&ctx.owner, &ctx.hub_id, &next).is_err());
+
+        ctx.env.mock_all_auths();
+        assert_eq!(ctx.hub.get_controller(&ctx.hub_id), ctx.owner);
+    }
+}

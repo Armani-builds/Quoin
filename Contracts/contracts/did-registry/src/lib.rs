@@ -1,6 +1,6 @@
 #![no_std]
 use soroban_sdk::{
-    contract, contractimpl, contracttype, symbol_short,
+    contract, contractimpl, contracttype, panic_with_error, symbol_short,
     Address, Bytes, Env, Map, Symbol, Vec,
     contracterror,
 };
@@ -20,6 +20,9 @@ mod keys {
     pub const DIDS:    Symbol = symbol_short!("dids");
     pub const DID_CNT: Symbol = symbol_short!("did_cnt");
     pub const ADDRMAP: Symbol = symbol_short!("addr_did");
+    /// Public key (Bytes) -> DID it is bound to. Covers both `did:key`
+    /// identifiers and verification-method keys.
+    pub const KEY_BIND: Symbol = symbol_short!("key_bind");
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -78,6 +81,9 @@ pub enum DIDRegistryError {
     GovernanceError           = 3008,
     /// Returned when `initialize()` is called more than once.
     AlreadyInitialized        = 3009,
+    /// The identifier (stellar address or public key) is already bound to
+    /// a DID owned by another controller.
+    IdentifierAlreadyBound    = 3010,
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -128,9 +134,11 @@ impl DIDRegistryContract {
         // Derive a deterministic DID symbol from the address using the counter
         let did_id = Self::address_to_did_symbol(&env, &stellar_address);
 
+        // The stellar address is the identifier: it can only back one DID.
         if Self::load_document(&env, &did_id).is_some() {
-            panic!("DID already exists");
+            panic_with_error!(&env, DIDRegistryError::IdentifierAlreadyBound);
         }
+        Self::bind_method_keys(&env, &did_id, &verification_methods);
 
         let mut authentication = Vec::new(&env);
         for vm in verification_methods.iter() {
@@ -193,6 +201,11 @@ impl DIDRegistryContract {
         if Self::load_document(&env, &did_id).is_some() {
             panic!("DID already exists");
         }
+
+        // A `did:key` identifier is its public key: reject keys that already
+        // identify (or verify for) another DID.
+        Self::bind_key(&env, &did_id, &public_key);
+        Self::bind_method_keys(&env, &did_id, &verification_methods);
 
         let mut authentication = Vec::new(&env);
         for vm in verification_methods.iter() {
@@ -261,6 +274,11 @@ impl DIDRegistryContract {
         if doc.deactivated { panic!("DID is deactivated"); }
 
         if let Some(vms) = verification_methods {
+            // Release this DID's old method keys, then bind the new set. A
+            // key already bound to a different DID is rejected; re-using the
+            // DID's own keys in an authorized update is fine.
+            Self::unbind_method_keys(&env, &did, &doc.verification_methods);
+            Self::bind_method_keys(&env, &did, &vms);
             doc.authentication = Vec::new(&env);
             for vm in vms.iter() { doc.authentication.push_back(vm.id.clone()); }
             doc.verification_methods = vms;
@@ -306,6 +324,7 @@ impl DIDRegistryContract {
         if doc.verification_methods.iter().any(|vm| vm.id == verification_method.id) {
             panic!("Verification method already exists");
         }
+        Self::bind_key(&env, &did, &verification_method.public_key);
 
         doc.authentication.push_back(verification_method.id.clone());
         doc.verification_methods.push_back(verification_method.clone());
@@ -354,11 +373,60 @@ impl DIDRegistryContract {
         result
     }
 
+    /// DID that a public key (did:key identifier or verification-method key)
+    /// is bound to, if any.
+    pub fn get_did_for_key(env: Env, public_key: Bytes) -> Option<Symbol> {
+        Self::key_owner(&env, &public_key)
+    }
+
     pub fn get_did_count(env: Env) -> u64 {
         env.storage().persistent().get(&keys::DID_CNT).unwrap_or(0)
     }
 
     // ── Internal helpers ──────────────────────────────────────────────────
+
+    /// Bind `key` to `did`. Panics with `IdentifierAlreadyBound` if the key
+    /// already belongs to a different DID. Empty keys are ignored.
+    fn bind_key(env: &Env, did: &Symbol, key: &Bytes) {
+        if key.is_empty() {
+            return;
+        }
+        let mut map: Map<Bytes, Symbol> = env.storage().persistent()
+            .get(&keys::KEY_BIND).unwrap_or_else(|| Map::new(env));
+        if let Some(bound) = map.get(key.clone()) {
+            if &bound != did {
+                panic_with_error!(env, DIDRegistryError::IdentifierAlreadyBound);
+            }
+            return;
+        }
+        map.set(key.clone(), did.clone());
+        env.storage().persistent().set(&keys::KEY_BIND, &map);
+    }
+
+    fn bind_method_keys(env: &Env, did: &Symbol, vms: &Vec<VerificationMethod>) {
+        for vm in vms.iter() {
+            Self::bind_key(env, did, &vm.public_key);
+        }
+    }
+
+    /// Release method keys bound to `did` (keys bound elsewhere are untouched).
+    fn unbind_method_keys(env: &Env, did: &Symbol, vms: &Vec<VerificationMethod>) {
+        let mut map: Map<Bytes, Symbol> = env.storage().persistent()
+            .get(&keys::KEY_BIND).unwrap_or_else(|| Map::new(env));
+        for vm in vms.iter() {
+            if map.get(vm.public_key.clone()).as_ref() == Some(did) {
+                map.remove(vm.public_key.clone());
+            }
+        }
+        env.storage().persistent().set(&keys::KEY_BIND, &map);
+    }
+
+    /// Return the DID a public key is bound to, if any.
+    fn key_owner(env: &Env, key: &Bytes) -> Option<Symbol> {
+        let map: Map<Bytes, Symbol> = env.storage().persistent()
+            .get(&keys::KEY_BIND).unwrap_or_else(|| Map::new(env));
+        map.get(key.clone())
+    }
 
     fn is_authorized(_env: &Env, caller: &Address, doc: &DIDDocument) -> bool {
         caller == &doc.owner

@@ -391,3 +391,196 @@ fn test_all_three_fee_tiers_create_pools() {
         assert_eq!(pool.dynamic_fee_bps, tier);
     }
 }
+
+// ── CT-29: position accounting on partial / full / repeated withdrawals ───────
+
+fn add_in_range(
+    env: &Env,
+    client: &AmmContractClient<'_>,
+    ta: &Address,
+    tb: &Address,
+    lp: &Address,
+) -> crate::AddLiquidityResult {
+    mint(env, ta, tb, lp, 10_000_000);
+    client.add_liquidity(lp, ta, tb, &-512i32, &512i32, &1_000_000i128, &1_000_000i128, &0i128, &0i128)
+}
+
+#[test]
+fn test_partial_withdrawal_updates_position_and_pool_together() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, _, _) = setup(&env);
+    let (ta, tb) = make_pool(&env, &client, &admin);
+    let lp = Address::generate(&env);
+    let r = add_in_range(&env, &client, &ta, &tb, &lp);
+
+    let pool_before = client.get_pool(&ta, &tb).unwrap();
+    let third = r.liquidity / 3;
+    client.remove_liquidity(&lp, &r.position_id, &third, &0i128, &0i128);
+
+    let pos = client.get_position(&r.position_id).unwrap();
+    let pool = client.get_pool(&ta, &tb).unwrap();
+    assert_eq!(pos.liquidity, r.liquidity - third);
+    assert_eq!(pool.liquidity, pool_before.liquidity - third);
+    assert_eq!(pool.active_liquidity, pool_before.active_liquidity - third);
+    assert_eq!(pool.liquidity, pos.liquidity, "single LP: pool total must equal its position");
+}
+
+#[test]
+fn test_repeated_partial_withdrawals_close_position_cleanly() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, _, _) = setup(&env);
+    let (ta, tb) = make_pool(&env, &client, &admin);
+    let lp = Address::generate(&env);
+    let r = add_in_range(&env, &client, &ta, &tb, &lp);
+
+    let quarter = r.liquidity / 4;
+    for _ in 0..3 {
+        client.remove_liquidity(&lp, &r.position_id, &quarter, &0i128, &0i128);
+    }
+    let remaining = client.get_position(&r.position_id).unwrap().liquidity;
+    assert_eq!(remaining, r.liquidity - 3 * quarter);
+    assert_eq!(client.get_pool(&ta, &tb).unwrap().liquidity, remaining);
+
+    client.remove_liquidity(&lp, &r.position_id, &remaining, &0i128, &0i128);
+    assert!(client.get_position(&r.position_id).is_none());
+    assert_eq!(client.get_lp_positions(&lp).len(), 0);
+    let pool = client.get_pool(&ta, &tb).unwrap();
+    assert_eq!(pool.liquidity, 0);
+    assert_eq!(pool.active_liquidity, 0);
+}
+
+#[test]
+fn test_full_withdrawal_then_second_withdrawal_fails() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, _, _) = setup(&env);
+    let (ta, tb) = make_pool(&env, &client, &admin);
+    let lp = Address::generate(&env);
+    let r = add_in_range(&env, &client, &ta, &tb, &lp);
+
+    client.remove_liquidity(&lp, &r.position_id, &r.liquidity, &0i128, &0i128);
+    assert_eq!(client.get_pool(&ta, &tb).unwrap().liquidity, 0);
+    assert!(client
+        .try_remove_liquidity(&lp, &r.position_id, &1i128, &0i128, &0i128)
+        .is_err());
+}
+
+#[test]
+fn test_over_withdrawal_rejected_and_state_unchanged() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, _, _) = setup(&env);
+    let (ta, tb) = make_pool(&env, &client, &admin);
+    let lp = Address::generate(&env);
+    let r = add_in_range(&env, &client, &ta, &tb, &lp);
+
+    let pool_before = client.get_pool(&ta, &tb).unwrap();
+    assert!(client
+        .try_remove_liquidity(&lp, &r.position_id, &(r.liquidity + 1), &0i128, &0i128)
+        .is_err());
+    assert_eq!(client.get_position(&r.position_id).unwrap().liquidity, r.liquidity);
+    assert_eq!(client.get_pool(&ta, &tb).unwrap().liquidity, pool_before.liquidity);
+}
+
+#[test]
+fn test_one_lp_exit_does_not_change_other_positions() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, _, _) = setup(&env);
+    let (ta, tb) = make_pool(&env, &client, &admin);
+    let alice = Address::generate(&env);
+    let bob = Address::generate(&env);
+    let a = add_in_range(&env, &client, &ta, &tb, &alice);
+    let b = add_in_range(&env, &client, &ta, &tb, &bob);
+
+    client.remove_liquidity(&alice, &a.position_id, &(a.liquidity / 2), &0i128, &0i128);
+    client.remove_liquidity(&alice, &a.position_id, &(a.liquidity - a.liquidity / 2), &0i128, &0i128);
+
+    assert!(client.get_position(&a.position_id).is_none());
+    assert_eq!(client.get_position(&b.position_id).unwrap().liquidity, b.liquidity);
+    assert_eq!(client.get_pool(&ta, &tb).unwrap().liquidity, b.liquidity);
+}
+
+// ── CT-30: IL hedge calculations with zero reserves ───────────────────────────
+
+#[test]
+fn test_estimate_il_on_empty_pool_returns_zero_reserves_error() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, _, _) = setup(&env);
+    let (ta, tb) = make_pool(&env, &client, &admin);
+    let lp = Address::generate(&env);
+    mint(&env, &ta, &tb, &lp, 10_000_000);
+
+    // Out-of-range position: the pool keeps zero active reserves.
+    let r = client.add_liquidity(&lp, &ta, &tb, &1024i32, &2048i32, &1_000_000i128, &1_000_000i128, &0i128, &0i128);
+    assert_eq!(client.get_pool(&ta, &tb).unwrap().liquidity, 0);
+
+    assert_eq!(
+        client.try_estimate_il(&r.position_id).err().unwrap().unwrap(),
+        crate::AmmError::ZeroReserves
+    );
+}
+
+#[test]
+fn test_estimate_il_normal_pool_succeeds() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, _, _) = setup(&env);
+    let (ta, tb) = make_pool(&env, &client, &admin);
+    let lp = Address::generate(&env);
+    let r = add_in_range(&env, &client, &ta, &tb, &lp);
+
+    let il = client.try_estimate_il(&r.position_id);
+    assert!(il.is_ok());
+    assert!(client.estimate_il(&r.position_id).abs() < 100);
+}
+
+#[test]
+fn test_il_helpers_guard_zero_reserves_directly() {
+    use crate::il_hedge::{compute_hedge_release, estimate_il_bps};
+    use crate::{AmmError, LpPosition, PoolState};
+
+    let env = Env::default();
+    let ta = Address::generate(&env);
+    let tb = Address::generate(&env);
+    let empty_pool = PoolState {
+        token_a: ta.clone(),
+        token_b: tb.clone(),
+        sqrt_price: 0,
+        current_tick: 0,
+        liquidity: 0,
+        fee_tier: 30,
+        dynamic_fee_bps: 30,
+        fee_growth_global_a: 0,
+        fee_growth_global_b: 0,
+        total_volume: 0,
+        active_liquidity: 0,
+        il_reserve_a: 100,
+        il_reserve_b: 100,
+    };
+    let position = LpPosition {
+        id: 1,
+        owner: Address::generate(&env),
+        pool_key: PoolKey { token_a: ta, token_b: tb },
+        tick_lower: -512,
+        tick_upper: 512,
+        liquidity: 1_000,
+        fee_growth_inside_a_last: 0,
+        fee_growth_inside_b_last: 0,
+        tokens_owed_a: 0,
+        tokens_owed_b: 0,
+        created_at: 0,
+    };
+
+    assert_eq!(estimate_il_bps(&position, &empty_pool), Err(AmmError::ZeroReserves));
+    // Zero price with non-zero liquidity is also rejected.
+    let mut zero_price = empty_pool.clone();
+    zero_price.liquidity = 1_000;
+    assert_eq!(estimate_il_bps(&position, &zero_price), Err(AmmError::ZeroReserves));
+    // Hedge release on an empty pool returns nothing instead of dividing by zero.
+    assert_eq!(compute_hedge_release(&empty_pool, 10, 0), (0, 0));
+    assert_eq!(compute_hedge_release(&empty_pool, 0, 0), (0, 0));
+}
