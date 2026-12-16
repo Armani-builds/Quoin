@@ -254,13 +254,28 @@ impl RiskManager {
         }
     }
 
-    /// Check if trade respects position limits
-    pub fn check_position_limit(env: &Env, user: &Address, trade_amount: i128) -> bool {
+    /// Whether a single trade is within the tier's maximum trade size.
+    /// Like every limit here, the bound is inclusive.
+    pub fn check_trade_size(env: &Env, user: &Address, trade_amount: i128) -> bool {
         let profile = Self::get_user_profile(env, user);
         let config = Self::get_tier_config(env, profile.tier);
-        
-        let new_position = profile.current_position_size + trade_amount;
-        new_position <= config.max_position_size
+
+        trade_amount <= config.max_trade_size
+    }
+
+    /// Whether moving the position by `delta` (positive to buy, negative to
+    /// sell) stays within the limit. Long and short exposure are both capped,
+    /// inclusively. A trade that reduces an over-limit position is allowed.
+    pub fn check_position_limit(env: &Env, user: &Address, delta: i128) -> bool {
+        let profile = Self::get_user_profile(env, user);
+        let config = Self::get_tier_config(env, profile.tier);
+
+        let current = profile.current_position_size;
+        let Some(new_position) = current.checked_add(delta) else {
+            return false;
+        };
+        let exposure = new_position.unsigned_abs();
+        exposure <= config.max_position_size.max(0) as u128 || exposure < current.unsigned_abs()
     }
 
     /// Check if trade respects daily volume cap
@@ -278,7 +293,10 @@ impl RiskManager {
             Self::update_user_profile(env, user, profile.clone());
         }
         
-        profile.daily_volume_used + trade_amount <= config.daily_volume_cap
+        profile
+            .daily_volume_used
+            .checked_add(trade_amount)
+            .is_some_and(|total| total <= config.daily_volume_cap)
     }
 
     /// Consume daily volume quota

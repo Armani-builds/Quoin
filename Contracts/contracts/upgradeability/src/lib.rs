@@ -152,10 +152,17 @@ mod test {
         assert!(client.check_initialized());
     }
 
-    // Note: Tests for double-init rejection (panic path) are covered by
-    // the integration tests in `integration-tests/tests/initializer_protection.rs`
-    // because Soroban cdylib panics cause process abort rather than unwinding,
-    // which cannot be caught by the unit test harness.
+    #[test]
+    fn test_repeated_initialization_is_rejected_and_keeps_the_flag() {
+        let env = Env::default();
+        let contract_id = env.register_contract(None, TestInitContract);
+        let client = TestInitContractClient::new(&env, &contract_id);
+        client.do_init();
+
+        assert!(client.try_do_init().is_err());
+        assert!(client.try_do_ensure().is_err());
+        assert!(client.check_initialized());
+    }
 
     #[test]
     fn test_is_initialized_returns_false_before_mark() {
