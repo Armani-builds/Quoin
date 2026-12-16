@@ -4,12 +4,15 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import Navbar from "../components/Navbar";
 import { useRouter } from "next/navigation";
 import {
-  API_BASE_URL,
   fetchCurrentUser,
   getToken,
   isUnauthorized,
+  normalizeToken,
   removeToken,
+  requestNonce,
   setToken,
+  walletLogin,
+  type NonceChallenge,
   type User,
   type Wallet,
 } from "../lib/auth";
@@ -97,11 +100,47 @@ export default function ProfilePage() {
       }
     } finally {
       if (!controller.signal.aborted) setIsLoading(false);
+  const [publicKey, setPublicKey] = useState("");
+  const [signature, setSignature] = useState("");
+  const [challenge, setChallenge] = useState<NonceChallenge | null>(null);
+  const [isSigningIn, setIsSigningIn] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
+  const hydratedRef = useRef(false);
+  // Set synchronously so a double-click / repeated Enter can't start a second
+  // sign-in before the `isLoading` re-render disables the button.
+  const inFlightRef = useRef(false);
+  const tokenInputRef = useRef<HTMLInputElement | null>(null);
+
+  const loadUser = useCallback(async (tokenValue: string) => {
+    if (inFlightRef.current) return false;
+    inFlightRef.current = true;
+    setIsLoading(true);
+    setError(null);
+    try {
+      const current = await fetchCurrentUser(tokenValue);
+      setUser(current);
+      return true;
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : "Failed to load user profile",
+      );
+      setUser(null);
+      removeToken();
+      return false;
+    } finally {
+      // Always release the guard so a failed attempt can be retried.
+      inFlightRef.current = false;
+      setIsLoading(false);
     }
   }, []);
 
   useEffect(() => {
     const stored = getToken();
+    if (hydratedRef.current) return;
+    hydratedRef.current = true;
+
+    const stored = normalizeToken(getToken());
+    if (!stored) removeToken();
     if (stored) {
       void loadUser(stored);
     }
@@ -110,10 +149,55 @@ export default function ProfilePage() {
 
   const handleLogin = async (event: React.FormEvent) => {
     event.preventDefault();
+    const key = publicKey.trim();
+    if (!key || (challenge && !signature.trim())) return;
+
+    setIsSigningIn(true);
+    setError(null);
+    setNotice(null);
+    try {
+      if (!challenge) {
+        setChallenge(await requestNonce(key));
+        return;
+      }
+      const result = await walletLogin({
+        publicKey: key,
+        signature: signature.trim(),
+        nonce: challenge.nonce,
+      });
+      const token = normalizeToken(result.accessToken);
+      if (!token) throw new Error("The server did not return a usable token.");
+      // Store the token only once the profile lookup has accepted it.
+      const current = await fetchCurrentUser(token);
+      setToken(token);
+      setUser(current);
+      setChallenge(null);
+      setSignature("");
+      setNotice("Signed in.");
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Sign-in failed";
+      // A used or expired nonce cannot be retried; a bad signature can.
+      if (/nonce|expired|used/i.test(message)) {
+        setChallenge(null);
+        setSignature("");
+      }
+      setError(message);
+    } finally {
+      setIsSigningIn(false);
+    if (inFlightRef.current) return;
     const value = newToken.trim();
-    if (!value) return;
+    if (!value) {
+      tokenInputRef.current?.focus();
+      return;
+    }
     setToken(value);
-    await loadUser(value);
+    const ok = await loadUser(value);
+    if (!ok) {
+      // Leave the entered token in place and return focus to it so the user
+      // can correct it and submit again.
+      tokenInputRef.current?.focus();
+      tokenInputRef.current?.select();
+    }
   };
 
   const handleLogout = () => {
@@ -122,7 +206,9 @@ export default function ProfilePage() {
     removeToken();
     setUser(null);
     setError(null);
-    setNewToken("");
+    setNotice(null);
+    setChallenge(null);
+    setSignature("");
     router.replace("/");
   };
 
@@ -153,7 +239,19 @@ export default function ProfilePage() {
                 Retry
               </button>
             )}
+          <div
+            id="profile-login-error"
+            role="alert"
+            className="rounded-2xl border border-red-500/30 bg-red-500/10 px-6 py-4 text-red-300 mb-6"
+          >
+            {error} You can correct the token and try again.
           </div>
+        )}
+
+        {notice && user && (
+          <p role="status" className="mb-4 text-sm text-green-400">
+            {notice}
+          </p>
         )}
 
         {!user && (
@@ -162,30 +260,81 @@ export default function ProfilePage() {
               Log in to view your profile
             </h2>
             <p className="text-sm text-white/60 mb-4">
-              Obtain an access token by calling
-              <code className="text-cyan-300 font-mono text-xs">
-                POST {API_BASE_URL}/auth/wallet/login
-              </code>{" "}
-              (request a nonce, sign it, then log in), then paste the returned
-              `accessToken` below.
+              Enter your Stellar public key, sign the message we give you with
+              that wallet, then paste the signature.
             </p>
+            <form onSubmit={handleLogin} className="flex flex-col gap-3">
+              <label htmlFor="public-key" className="text-sm font-medium">
+                Stellar public key
+              </label>
+              <input
+                id="public-key"
+                type="text"
+                value={publicKey}
+                onChange={(event) => {
+                  setPublicKey(event.target.value);
+                  setChallenge(null);
+                  setSignature("");
+                }}
+                placeholder="G..."
+                autoComplete="off"
+                spellCheck={false}
+                className="w-full rounded-2xl border border-white/10 bg-black/50 px-4 py-3 text-sm outline-none placeholder:text-white/30 focus:border-cyan-400/40"
             <form
               onSubmit={handleLogin}
+              aria-busy={isLoading}
               className="flex flex-col gap-3 md:flex-row md:gap-4"
             >
+              <label htmlFor="access-token" className="sr-only">
+                Access token
+              </label>
               <input
+                ref={tokenInputRef}
+                id="access-token"
                 type="text"
                 value={newToken}
+                readOnly={isLoading}
+                autoComplete="off"
+                spellCheck={false}
+                aria-invalid={error && !user ? true : undefined}
+                aria-describedby={error && !user ? "profile-login-error" : undefined}
                 onChange={(event) => setNewToken(event.target.value)}
                 placeholder="Paste access token..."
                 className="flex-1 mt-2 w-full rounded-2xl border border-white/10 bg-black/50 px-4 py-3 text-sm outline-none placeholder:text-white/30 focus:border-cyan-400/40"
               />
+
+              {challenge && (
+                <>
+                  <p className="text-sm text-white/60">Sign exactly this text:</p>
+                  <code className="block break-all rounded-xl bg-black/50 p-3 text-xs text-cyan-300">
+                    {challenge.message}
+                  </code>
+                  <label htmlFor="signature" className="text-sm font-medium">
+                    Signature (base64)
+                  </label>
+                  <textarea
+                    id="signature"
+                    rows={3}
+                    value={signature}
+                    onChange={(event) => setSignature(event.target.value)}
+                    spellCheck={false}
+                    className="w-full rounded-2xl border border-white/10 bg-black/50 px-4 py-3 text-sm outline-none focus:border-cyan-400/40"
+                  />
+                </>
+              )}
+
               <button
                 type="submit"
+                disabled={isSigningIn || isLoading}
                 disabled={isLoading}
+                aria-busy={isLoading}
                 className="rounded-full bg-cyan-300 px-6 py-3 text-sm font-semibold text-black transition hover:bg-cyan-200 disabled:opacity-60 disabled:cursor-not-allowed"
               >
-                {isLoading ? "Signing in..." : "Sign in"}
+                {isSigningIn
+                  ? "Please wait..."
+                  : challenge
+                    ? "Verify and sign in"
+                    : "Get message to sign"}
               </button>
             </form>
           </section>
