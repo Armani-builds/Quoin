@@ -7,6 +7,7 @@ import {
   API_BASE_URL,
   fetchCurrentUser,
   getToken,
+  isUnauthorized,
   removeToken,
   setToken,
   type User,
@@ -69,38 +70,42 @@ export default function ProfilePage() {
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [newToken, setNewToken] = useState("");
-  const hydratedRef = useRef(false);
+  const requestRef = useRef<AbortController | null>(null);
 
-  const loadUser = useCallback(
-    async (tokenValue: string) => {
-      setIsLoading(true);
-      setError(null);
-      try {
-        const current = await fetchCurrentUser(tokenValue);
-        setUser(current);
-      } catch (err) {
+  const loadUser = useCallback(async (tokenValue: string) => {
+    requestRef.current?.abort();
+    const controller = new AbortController();
+    requestRef.current = controller;
+    setIsLoading(true);
+    setError(null);
+    try {
+      const current = await fetchCurrentUser(tokenValue, controller.signal);
+      if (controller.signal.aborted) return;
+      setUser(current);
+    } catch (err) {
+      // Left the page, signed out, or started a newer request.
+      if (controller.signal.aborted) return;
+      setUser(null);
+      if (isUnauthorized(err)) {
+        removeToken();
+        setError("Your session has expired. Please sign in again.");
+      } else {
+        // Keep the token so the request can be retried.
         setError(
           err instanceof Error ? err.message : "Failed to load user profile",
         );
-        setUser(null);
-        removeToken();
-      } finally {
-        setIsLoading(false);
       }
-    },
-    [removeToken],
-  );
+    } finally {
+      if (!controller.signal.aborted) setIsLoading(false);
+    }
+  }, []);
 
   useEffect(() => {
-    if (hydratedRef.current) return;
-    hydratedRef.current = true;
-
     const stored = getToken();
     if (stored) {
       void loadUser(stored);
-    } else {
-      setIsLoading(false);
     }
+    return () => requestRef.current?.abort();
   }, [loadUser]);
 
   const handleLogin = async (event: React.FormEvent) => {
@@ -112,6 +117,8 @@ export default function ProfilePage() {
   };
 
   const handleLogout = () => {
+    requestRef.current?.abort();
+    setIsLoading(false);
     removeToken();
     setUser(null);
     setError(null);
@@ -134,6 +141,18 @@ export default function ProfilePage() {
         {!isLoading && error && !user && (
           <div className="rounded-2xl border border-red-500/30 bg-red-500/10 px-6 py-4 text-red-300 mb-6">
             {error}
+            {getToken() && (
+              <button
+                type="button"
+                onClick={() => {
+                  const stored = getToken();
+                  if (stored) void loadUser(stored);
+                }}
+                className="ml-3 underline"
+              >
+                Retry
+              </button>
+            )}
           </div>
         )}
 

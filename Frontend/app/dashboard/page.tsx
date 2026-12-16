@@ -2,7 +2,13 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import Navbar from "../components/Navbar";
-import { fetchCurrentUser, getToken, removeToken, type User } from "../lib/auth";
+import {
+  fetchCurrentUser,
+  getToken,
+  isUnauthorized,
+  removeToken,
+  type User,
+} from "../lib/auth";
 
 /** How often the dashboard re-fetches while the tab is visible. */
 const REFRESH_INTERVAL_MS = 10_000;
@@ -23,6 +29,7 @@ export default function DashboardPage() {
   const [sortKey, setSortKey] = useState<SortKey>("label");
   const [sortDirection, setSortDirection] = useState<SortDirection>("asc");
   const inFlightRef = useRef(false);
+  const requestRef = useRef<AbortController | null>(null);
 
   const refresh = useCallback(async () => {
     const token = getToken();
@@ -34,21 +41,30 @@ export default function DashboardPage() {
     // Skip if a request is still running so slow responses never pile up.
     if (inFlightRef.current) return;
     inFlightRef.current = true;
+    const controller = new AbortController();
+    requestRef.current = controller;
     try {
-      const current = await fetchCurrentUser(token);
+      const current = await fetchCurrentUser(token, controller.signal);
+      if (controller.signal.aborted) return;
       setUser(current);
       setError(null);
       setLastUpdated(new Date());
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to refresh data");
-      // Keep the last good data on screen; only drop the session on 401-style failures.
-      if (err instanceof Error && /\(401\)|unauthori[sz]ed/i.test(err.message)) {
+      if (controller.signal.aborted) return;
+      // Keep the last good data on screen; only drop the session on a 401.
+      if (isUnauthorized(err)) {
         removeToken();
         setUser(null);
+        setError("Your session has expired. Sign in again from the Profile page.");
+      } else {
+        setError(err instanceof Error ? err.message : "Failed to refresh data");
       }
     } finally {
-      inFlightRef.current = false;
-      setIsLoading(false);
+      // An aborted request must not release a newer one or touch state.
+      if (!controller.signal.aborted) {
+        inFlightRef.current = false;
+        setIsLoading(false);
+      }
     }
   }, []);
 
@@ -81,6 +97,8 @@ export default function DashboardPage() {
     window.addEventListener("online", onVisibility);
     return () => {
       stop();
+      requestRef.current?.abort();
+      inFlightRef.current = false;
       document.removeEventListener("visibilitychange", onVisibility);
       window.removeEventListener("online", onVisibility);
     };
