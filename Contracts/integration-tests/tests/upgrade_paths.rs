@@ -21,7 +21,7 @@ extern crate std;
 
 use soroban_sdk::{
     testutils::Address as _,
-    Address, Bytes, Env, Map, Symbol, Vec,
+    Address, Bytes, BytesN, Env, Map, Symbol, Vec,
 };
 
 use did_registry::{DIDRegistryContract, DIDRegistryError, VerificationMethod};
@@ -413,4 +413,38 @@ fn vc_upgrade_simulation_guard() {
 
     let guard_check = client_v2.try_initialize(&admin, &approvers, &executor);
     assert!(guard_check.is_err(), "v2 second init must be rejected");
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Unauthorized upgrades and repeated initialization
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn identity_hub_failed_reinit_and_upgrade_preserve_state() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let cid = env.register_contract(None, IdentityHubContract);
+    let client = identity_hub::IdentityHubContractClient::new(&env, &cid);
+
+    let admin = Address::generate(&env);
+    let executor = Address::generate(&env);
+    let attacker = Address::generate(&env);
+    let approvers = make_approvers(&env, 1);
+
+    client.initialize(&admin, &approvers, &executor);
+    client.create_hub(&admin, &soroban_sdk::symbol_short!("did_own"));
+
+    // Successive takeover attempts must all fail...
+    for _ in 0..2 {
+        let second = client.try_initialize(&attacker, &approvers, &attacker);
+        assert_eq!(second, Err(Ok(IdentityHubError::AlreadyInitialized)));
+    }
+
+    // ...without granting the attacker the right to upgrade...
+    let upgrade = client.try_upgrade(&attacker, &BytesN::from_array(&env, &[0; 32]));
+    assert_eq!(upgrade, Err(Ok(IdentityHubError::Unauthorized)));
+
+    // ...and the existing state is untouched.
+    assert_eq!(client.get_hub_count(), 1);
 }

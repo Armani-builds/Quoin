@@ -964,7 +964,12 @@ impl UpgradeableTradingContract {
 
         #[cfg(not(test))]
         {
-            if !RiskManager::check_position_limit(&env, &trader, amount) {
+            if !RiskManager::check_trade_size(&env, &trader, amount) {
+                return Err(TradeError::PositionLimitExceeded);
+            }
+
+            let delta = if is_buy { amount } else { -amount };
+            if !RiskManager::check_position_limit(&env, &trader, delta) {
                 return Err(TradeError::PositionLimitExceeded);
             }
 
@@ -1032,7 +1037,12 @@ impl UpgradeableTradingContract {
             return Err(TradeError::InvalidPrice);
         }
 
-        if !RiskManager::check_position_limit(&env, &trader, amount) {
+        if !RiskManager::check_trade_size(&env, &trader, amount) {
+            return Err(TradeError::PositionLimitExceeded);
+        }
+
+        let delta = if is_buy { amount } else { -amount };
+        if !RiskManager::check_position_limit(&env, &trader, delta) {
             return Err(TradeError::PositionLimitExceeded);
         }
 
