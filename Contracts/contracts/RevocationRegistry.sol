@@ -22,7 +22,9 @@ contract RevocationRegistry is Ownable {
     mapping(address => mapping(uint256 => string)) public revocationReason;
 
     // Cached count of revoked tokens per contract. Kept exactly in sync with
-    // the number of set bits in `_revokedBitmap`.
+    // the number of set bits in `_revokedBitmap`, including bits whose expiry
+    // has lapsed: clearing or re-applying an expired revocation never changes
+    // the count unless a bit actually flips (CT-16).
     mapping(address => uint256) public revokedCount;
 
     event RevocationSet(
@@ -224,7 +226,9 @@ contract RevocationRegistry is Ownable {
     // ── Query functions ───────────────────────────────────────────────
 
     /// @dev Check if a single token is revoked.
-    ///      Returns false if the revocation has expired.
+    ///      Returns false if the revocation has expired. A revocation lapses at
+    ///      the exact expiry timestamp — the `block.timestamp >= expiry` rule
+    ///      documented here is the same one the write path applies (CT-15).
     function isRevoked(address tokenContract, uint256 tokenId) public view returns (bool) {
         uint256 bucket = tokenId / 256;
         uint256 bit = tokenId % 256;
@@ -232,7 +236,7 @@ contract RevocationRegistry is Ownable {
         if (!bitSet) return false;
         // Check time-based expiry
         uint256 exp = revocationExpiry[tokenContract][tokenId];
-        if (exp != 0 && block.timestamp > exp) return false;
+        if (exp != 0 && block.timestamp >= exp) return false;
         return true;
     }
 
@@ -282,11 +286,11 @@ contract RevocationRegistry is Ownable {
         bool bitSet = (current >> bit) & 1 == 1;
 
         uint256 storedExpiry = revocationExpiry[tokenContract][tokenId];
-        // A bit whose expiry has passed is still set but no longer in force,
-        // so it must not be treated as "already revoked": that made it
-        // impossible to revoke such a token again. See {isRevoked}.
+        // A bit whose expiry has been reached is still set but no longer in
+        // force, so it must not be treated as "already revoked". This is the
+        // same `block.timestamp >= expiry` rule {isRevoked} documents (CT-15).
         bool currentlyRevoked =
-            bitSet && !(storedExpiry != 0 && block.timestamp > storedExpiry);
+            bitSet && !(storedExpiry != 0 && block.timestamp >= storedExpiry);
 
         if (isTokenRevoked) {
             if (currentlyRevoked) return;
