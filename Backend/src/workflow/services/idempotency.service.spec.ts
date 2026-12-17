@@ -64,6 +64,41 @@ describe('IdempotencyService', () => {
       expect(key1).not.toBe(key2);
     });
 
+    it('should ignore nested object property order while preserving array order', () => {
+      const input1 = {
+        nested: { z: 1, a: { y: 2, x: 3 } },
+        items: [{ b: 2, a: 1 }, ['first', { d: 4, c: 3 }]],
+      };
+      const input2 = {
+        items: [{ a: 1, b: 2 }, ['first', { c: 3, d: 4 }]],
+        nested: { a: { x: 3, y: 2 }, z: 1 },
+      };
+      const inputWithDifferentArrayOrder = {
+        ...input2,
+        items: [...input2.items].reverse(),
+      };
+
+      const key1 = service.generateWorkflowIdempotencyKey(
+        'contract_deployment',
+        'user123',
+        input1,
+      );
+      const key2 = service.generateWorkflowIdempotencyKey(
+        'contract_deployment',
+        'user123',
+        input2,
+      );
+      const keyWithDifferentArrayOrder =
+        service.generateWorkflowIdempotencyKey(
+          'contract_deployment',
+          'user123',
+          inputWithDifferentArrayOrder,
+        );
+
+      expect(key1).toBe(key2);
+      expect(key1).not.toBe(keyWithDifferentArrayOrder);
+    });
+
     it('should generate different keys for different users', () => {
       const workflowType = 'contract_deployment';
       const input = { contractCode: '0x123', contractName: 'TestContract' };
