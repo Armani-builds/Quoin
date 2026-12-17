@@ -385,6 +385,77 @@ fn test_mint_rejects_stale_price() {
 }
 
 #[test]
+fn test_liquidation_respects_oracle_timestamp_fresh_stale_boundary() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let admin = Address::generate(&env);
+    let user = Address::generate(&env);
+    let liquidator = Address::generate(&env);
+
+    let contract_id = env.register_contract(None, SyntheticAssetsContract);
+    let (coll_addr, _coll_client, coll_admin) = create_collateral_token(&env, &admin);
+    let synth_addr = env.register_stellar_asset_contract(contract_id.clone());
+    let synth_client = TokenClient::new(&env, &synth_addr);
+
+    let sc = SyntheticAssetsContractClient::new(&env, &contract_id);
+    sc.initialize(&admin);
+
+    let asset = symbol_short!("sTS");
+    // 60s freshness window to exercise boundary deterministically.
+    sc.register_asset(
+        &admin,
+        &asset,
+        &15000,
+        &12000,
+        &1300,
+        &50,
+        &coll_addr,
+        &synth_addr,
+        &60_u64,
+    );
+
+    // Set initial price at t=0 and open/mint while fresh.
+    sc.update_price(&admin, &asset, &1_000_000);
+    coll_admin.mint(&user, &10_000);
+    sc.open_cdp(&user, &asset, &1_500);
+    sc.mint(&user, &asset, &1_000);
+
+    // Move price up so position becomes undercollateralized (live cratio 10000 < 12000).
+    // Advance to boundary age (exactly max age) - should be accepted as fresh.
+    env.ledger().with_mut(|li| {
+        li.timestamp = 60;
+    });
+    sc.update_price(&admin, &asset, &1_500_000);
+
+    // Fresh/boundary: liquidation succeeds when oracle timestamp is exactly at max age boundary.
+    synth_client.transfer(&user, &liquidator, &1000_i128);
+    let seized = sc.liquidate(&liquidator, &user, &asset);
+    assert!(seized > 0);
+
+    // New CDP to test stale rejection.
+    let user2 = Address::generate(&env);
+    coll_admin.mint(&user2, &10_000);
+    env.ledger().with_mut(|li| {
+        li.timestamp = 60;
+    });
+    sc.update_price(&admin, &asset, &1_000_000);
+    sc.open_cdp(&user2, &asset, &1_500);
+    sc.mint(&user2, &asset, &1_000);
+    sc.update_price(&admin, &asset, &1_500_000); // makes it liquidatable but timestamp=60
+
+    // Age beyond window -> stale, liquidation must be rejected.
+    env.ledger().with_mut(|li| {
+        li.timestamp = 121;
+    });
+    let res = sc.try_liquidate(&liquidator, &user2, &asset);
+    assert_eq!(
+        res.expect_err("stale oracle should block liquidation"),
+        Ok(Error::PriceStale)
+    );
+}
+
+#[test]
 fn test_valid_price_path_after_rejection() {
     let env = Env::default();
     env.mock_all_auths();
