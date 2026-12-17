@@ -73,6 +73,72 @@ describe("RevocationRegistry (Optimized)", function () {
     });
   });
 
+  describe("Expiry rule consistency (CT-15)", function () {
+    it("applies the same expiry rule before, at, and after the timestamp", async () => {
+      const now = await time.latest();
+      const expiry = now + 100;
+      await registry.setRevokedWithExpiry(tokenContract, 7, true, expiry);
+
+      // Before the expiry: still revoked.
+      expect(await registry.isRevoked(tokenContract, 7)).to.equal(true);
+
+      // At the exact expiry timestamp the revocation has lapsed (>= rule).
+      await time.increaseTo(expiry);
+      expect(await registry.isRevoked(tokenContract, 7)).to.equal(false);
+
+      // Write path agrees: re-revoking a lapsed entry is a fresh revocation
+      // and never reports "already revoked".
+      await registry.setRevoked(tokenContract, 7, true);
+      expect(await registry.isRevoked(tokenContract, 7)).to.equal(true);
+      expect(await registry.revokedCount(tokenContract)).to.equal(1n);
+
+      // After the original expiry the permanent re-revocation stays in force.
+      await time.increaseTo(expiry + 3600);
+      expect(await registry.isRevoked(tokenContract, 7)).to.equal(true);
+      expect(await registry.revokedCount(tokenContract)).to.equal(1n);
+    });
+  });
+
+  describe("Revocation count accuracy around expiry (CT-16)", function () {
+    it("never double-counts when an expired revocation is reapplied", async () => {
+      const past = (await time.latest()) - 1;
+      await registry.setRevokedWithExpiry(tokenContract, 1, true, past);
+      expect(await registry.revokedCount(tokenContract)).to.equal(1n);
+
+      await registry.setRevoked(tokenContract, 1, true); // re-apply after expiry
+      expect(await registry.revokedCount(tokenContract)).to.equal(1n);
+      expect(await registry.isRevoked(tokenContract, 1)).to.equal(true);
+    });
+
+    it("decrements exactly once when an expired revocation is unrevoked", async () => {
+      const past = (await time.latest()) - 1;
+      await registry.setRevokedWithExpiry(tokenContract, 2, true, past);
+      expect(await registry.revokedCount(tokenContract)).to.equal(1n);
+
+      await registry.setRevoked(tokenContract, 2, false);
+      expect(await registry.revokedCount(tokenContract)).to.equal(0n);
+      expect(await registry.getRevokedBitmap(tokenContract, 0)).to.equal(0n);
+    });
+
+    it("clearAll counts sparse and expired bits exactly, including after clearing", async () => {
+      const past = (await time.latest()) - 1;
+      await registry.setRevokedWithExpiry(tokenContract, 2, true, past); // expired bit stays set
+      await registry.setRevoked(tokenContract, 0, true);   // bucket 0
+      await registry.setRevoked(tokenContract, 5000, true); // bucket 19 (sparse)
+      expect(await registry.revokedCount(tokenContract)).to.equal(3n);
+
+      await registry.clearAll(tokenContract);
+      expect(await registry.revokedCount(tokenContract)).to.equal(0n);
+      expect(await registry.getRevokedBitmap(tokenContract, 0)).to.equal(0n);
+      expect(await registry.getRevokedBitmap(tokenContract, 19)).to.equal(0n);
+      expect(await registry.isRevoked(tokenContract, 5000)).to.equal(false);
+
+      // Re-revoking after the clear counts from a clean slate — no overcount.
+      await registry.setRevoked(tokenContract, 5000, true);
+      expect(await registry.revokedCount(tokenContract)).to.equal(1n);
+    });
+  });
+
   describe("Bitmap storage packing", function () {
     it("should store 256 tokens in one storage slot", async () => {
       for (let i = 0; i < 256; i++) {
