@@ -5,7 +5,6 @@ import {
   useRef,
   useState,
   useSyncExternalStore,
-  type KeyboardEvent,
 } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
@@ -63,8 +62,8 @@ function isActiveHref(href: string, pathname: string, hash: string) {
 
 export default function Navbar() {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
-  const menuRef = useRef<HTMLUListElement>(null);
   const menuButtonRef = useRef<HTMLButtonElement>(null);
+  const headerRef = useRef<HTMLElement>(null);
   const [unreadNotificationCount, setUnreadNotificationCount] = useState(0);
   const pathname = usePathname();
   const hash = useSyncExternalStore(
@@ -78,36 +77,6 @@ export default function Navbar() {
     menuButtonRef.current?.focus();
   }
 
-  function handleMenuKeyDown(event: KeyboardEvent<HTMLUListElement>) {
-    const items = Array.from(
-      menuRef.current?.querySelectorAll<HTMLAnchorElement>(
-        '[role="menuitem"]',
-      ) ?? [],
-    );
-    const currentIndex = items.indexOf(document.activeElement as HTMLAnchorElement);
-    if (!items.length) return;
-
-    if (event.key === "Escape") {
-      event.preventDefault();
-      closeMobileMenu();
-      return;
-    }
-
-    const nextIndex =
-      event.key === "ArrowDown"
-        ? (currentIndex + 1) % items.length
-        : event.key === "ArrowUp"
-          ? (currentIndex - 1 + items.length) % items.length
-          : event.key === "Home"
-            ? 0
-            : event.key === "End"
-              ? items.length - 1
-              : -1;
-    if (nextIndex >= 0) {
-      event.preventDefault();
-      items[nextIndex].focus();
-    }
-  }
   useEffect(() => {
     const refreshCount = () => setUnreadNotificationCount(getUnreadNotificationCount());
     refreshCount();
@@ -119,8 +88,39 @@ export default function Navbar() {
     };
   }, []);
 
+  useEffect(() => {
+    if (!mobileMenuOpen) return;
+
+    function handleDocumentKeyDown(event: KeyboardEvent) {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setMobileMenuOpen(false);
+        menuButtonRef.current?.focus();
+      }
+    }
+
+    function handleDocumentPointerDown(event: PointerEvent) {
+      if (
+        event.target instanceof Node &&
+        !headerRef.current?.contains(event.target)
+      ) {
+        setMobileMenuOpen(false);
+      }
+    }
+
+    document.addEventListener("keydown", handleDocumentKeyDown);
+    document.addEventListener("pointerdown", handleDocumentPointerDown);
+    return () => {
+      document.removeEventListener("keydown", handleDocumentKeyDown);
+      document.removeEventListener("pointerdown", handleDocumentPointerDown);
+    };
+  }, [mobileMenuOpen]);
+
   return (
-    <header className="fixed top-0 left-0 right-0 z-50 px-4 pt-4 sm:px-6 sm:pt-5">
+    <header
+      ref={headerRef}
+      className="fixed top-0 left-0 right-0 z-50 px-4 pt-4 sm:px-6 sm:pt-5"
+    >
       <nav className="mx-auto flex max-w-6xl items-center justify-between rounded-full bg-primary px-6 py-3 sm:px-8 sm:py-4">
         <Link href="/" className="text-lg font-bold text-black sm:text-xl">
           Quoin
@@ -176,7 +176,9 @@ export default function Navbar() {
           ref={menuButtonRef}
           aria-controls="mobile-navigation-menu"
           aria-expanded={mobileMenuOpen}
-          aria-label="Toggle navigation menu"
+          aria-label={
+            mobileMenuOpen ? "Close navigation menu" : "Open navigation menu"
+          }
         >
           {mobileMenuOpen ? (
             <svg
@@ -210,46 +212,42 @@ export default function Navbar() {
         </button>
       </nav>
 
-      {mobileMenuOpen && (
-        <div className="mx-auto mt-2 max-w-6xl rounded-2xl bg-primary px-6 pb-4 md:hidden">
-          <ul
-            id="mobile-navigation-menu"
-            ref={menuRef}
-            role="menu"
-            onKeyDown={handleMenuKeyDown}
-            className="flex flex-col gap-2 py-4"
-          >
-            {NAV_LINKS.map(({ label, href }) => {
-              const active = isActiveHref(href, pathname, hash);
+      <nav
+        aria-label="Mobile navigation"
+        id="mobile-navigation-menu"
+        hidden={!mobileMenuOpen}
+        className="mx-auto mt-2 max-w-6xl rounded-2xl bg-primary px-6 pb-4 md:hidden"
+      >
+        <ul className="flex flex-col gap-2 py-4">
+          {NAV_LINKS.map(({ label, href }) => {
+            const active = isActiveHref(href, pathname, hash);
 
-              return (
-                <li key={label}>
-                  <Link
-                    role="menuitem"
-                    href={href}
-                    aria-current={active ? "page" : undefined}
-                    className={`block rounded-xl px-4 py-2 text-sm font-medium transition-colors ${
-                      active
-                        ? "bg-white/20 text-white"
-                        : "text-white/75 hover:bg-white/10 hover:text-white"
-                    }`}
-                    onClick={closeMobileMenu}
-                  >
-                    {label}
-                  </Link>
-                </li>
-              );
-            })}
-          </ul>
-          <Link
-            href="#connect-wallet"
-            className="inline-block rounded-full border border-white/20 bg-[#333] px-5 py-2 text-sm font-medium text-white transition-opacity hover:opacity-90"
-            onClick={() => setMobileMenuOpen(false)}
-          >
-            Connect Wallet
-          </Link>
-        </div>
-      )}
+            return (
+              <li key={label}>
+                <Link
+                  href={href}
+                  aria-current={active ? "page" : undefined}
+                  className={`block rounded-xl px-4 py-2 text-sm font-medium transition-colors ${
+                    active
+                      ? "bg-white/20 text-white"
+                      : "text-white/75 hover:bg-white/10 hover:text-white"
+                  }`}
+                  onClick={closeMobileMenu}
+                >
+                  {label}
+                </Link>
+              </li>
+            );
+          })}
+        </ul>
+        <Link
+          href="#connect-wallet"
+          className="inline-block rounded-full border border-white/20 bg-[#333] px-5 py-2 text-sm font-medium text-white transition-opacity hover:opacity-90"
+          onClick={() => setMobileMenuOpen(false)}
+        >
+          Connect Wallet
+        </Link>
+      </nav>
     </header>
   );
 }
