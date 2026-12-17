@@ -423,6 +423,7 @@ impl AcademyVestingContract {
 
             total_claimable += claim_amount;
             schedule.claimed = true;
+            schedules.set(grant_id, schedule.clone());
             updated_schedules.push_back((grant_id, schedule, claim_amount));
         }
 
@@ -580,17 +581,18 @@ impl AcademyVestingContract {
             return Ok(0);
         }
 
-        // If cliff hasn't passed
-        if current_time < schedule.start_time + schedule.cliff {
-            return Ok(0);
-        }
-
         // If fully vested
         if current_time >= schedule.start_time + schedule.duration {
             return Ok(schedule.amount);
         }
 
-        // Partial vesting (linear vesting after cliff)
+        // The cliff is a strict threshold: no amount is claimable at the
+        // cliff timestamp itself; linear vesting begins immediately after.
+        if current_time <= schedule.start_time + schedule.cliff {
+            return Ok(0);
+        }
+
+        // Partial vesting (linear vesting after the cliff)
         let vested_duration = current_time - (schedule.start_time + schedule.cliff);
         let remaining_duration = schedule.duration - schedule.cliff;
 

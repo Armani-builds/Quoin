@@ -314,6 +314,9 @@ contract RevocationRegistry is Ownable {
             delete revocationExpiry[tokenContract][tokenId];
             delete revocationTimestamp[tokenContract][tokenId];
             delete revocationReason[tokenContract][tokenId];
+            emit RevocationSetWithReason(
+                tokenContract, tokenId, false, 0, block.timestamp, ""
+            );
         }
         emit RevocationSet(tokenContract, tokenId, isTokenRevoked, expiry);
     }
