@@ -92,7 +92,10 @@ contract SoulboundCredential is ERC721, Ownable {
     }
 
     /// @dev Issuer can revoke with a specific reason.  Records revocation timestamp.
+    ///      Rejects empty or whitespace-only reasons, with whitespace as defined by
+    ///      JS `String.prototype.trim()` (CT-02); use `revoke` for the default reason.
     function revokeWithReason(uint256 tokenId, string memory reason) external onlyOwner onlyRevocable(tokenId) {
+        require(!_isBlank(bytes(reason)), "SBT: revocation reason required");
         _revoke(tokenId, reason);
     }
 
@@ -220,5 +223,41 @@ contract SoulboundCredential is ERC721, Ownable {
         revokedAt[tokenId] = uint64(block.timestamp);
         revocationReason[tokenId] = reason;
         emit CredentialRevoked(tokenId, uint64(block.timestamp), reason);
+    }
+
+    /// @dev Returns true if the UTF-8 string `data` is empty or consists only of
+    ///      whitespace, using the same set as JS `String.prototype.trim()` so that
+    ///      on-chain "blank" matches `reason.trim() === ""` off-chain (CT-02).
+    function _isBlank(bytes memory data) private pure returns (bool) {
+        uint256 i = 0;
+        while (i < data.length) {
+            uint256 n = _whitespaceLength(data, i);
+            if (n == 0) return false;
+            i += n;
+        }
+        return true;
+    }
+
+    /// @dev Byte length of the whitespace character starting at `data[i]`, or 0
+    ///      if there is none. Covers ASCII 0x09-0x0D and 0x20, plus U+00A0,
+    ///      U+1680, U+2000-U+200A, U+2028, U+2029, U+202F, U+205F, U+3000 and
+    ///      U+FEFF. Truncated multi-byte sequences are treated as content.
+    function _whitespaceLength(bytes memory data, uint256 i) private pure returns (uint256) {
+        uint8 c0 = uint8(data[i]);
+        if (c0 == 0x20 || (c0 >= 0x09 && c0 <= 0x0D)) return 1;
+        if (i + 1 >= data.length) return 0;
+        uint8 c1 = uint8(data[i + 1]);
+        if (c0 == 0xC2 && c1 == 0xA0) return 2;
+        if (i + 2 >= data.length) return 0;
+        uint8 c2 = uint8(data[i + 2]);
+        if (
+            (c0 == 0xE1 && c1 == 0x9A && c2 == 0x80) ||
+            (c0 == 0xE2 && c1 == 0x80 &&
+                ((c2 >= 0x80 && c2 <= 0x8A) || c2 == 0xA8 || c2 == 0xA9 || c2 == 0xAF)) ||
+            (c0 == 0xE2 && c1 == 0x81 && c2 == 0x9F) ||
+            (c0 == 0xE3 && c1 == 0x80 && c2 == 0x80) ||
+            (c0 == 0xEF && c1 == 0xBB && c2 == 0xBF)
+        ) return 3;
+        return 0;
     }
 }

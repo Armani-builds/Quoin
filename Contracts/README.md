@@ -63,7 +63,7 @@ All state transitions are atomic and enforced by dedicated modifiers:
 
 **Issuer expectations:**
 - Call `issue(to, tokenId, expiresAt)` to mint. Use `expiresAt = 0` for no expiration.
-- Call `revoke(tokenId)` or `revokeWithReason(tokenId, reason)` to revoke. Revocation is permanent; use `reissue()` for replacement.
+- Call `revoke(tokenId)` or `revokeWithReason(tokenId, reason)` to revoke. `revokeWithReason` rejects empty or whitespace-only reasons; use `revoke` for the default reason. Revocation is permanent; use `reissue()` for replacement.
 - Call `renew(tokenId, newExpiresAt)` to extend an active credential. Cannot renew revoked or expired tokens.
 - Call `reissue(newHolder, oldTokenId, newTokenId, expiresAt)` to atomically burn old and mint new. Works for revoked, expired, or non-existent old tokens.
 
