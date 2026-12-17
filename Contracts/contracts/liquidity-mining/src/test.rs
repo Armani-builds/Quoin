@@ -283,3 +283,152 @@ mod tests {
         // Expected: Event contains user, governance_power, lockup_duration, timestamp
     }
 }
+
+/// CT-35: reward claims are capped at the funded reward balance and the
+/// pair's unpaid allocation; repeated claims can never overdraw the pool.
+mod reward_cap_tests {
+    use crate::{LiquidityMiningContract, LiquidityMiningContractClient, LiquidityMiningError};
+    use soroban_sdk::{
+        symbol_short,
+        testutils::{Address as _, Ledger},
+        token, Address, Env,
+    };
+
+    struct Ctx<'a> {
+        env: Env,
+        client: LiquidityMiningContractClient<'a>,
+        contract: Address,
+        admin: Address,
+        lp_token: Address,
+        reward_token: Address,
+    }
+
+    fn setup<'a>() -> Ctx<'a> {
+        let env = Env::default();
+        env.mock_all_auths();
+        env.ledger().with_mut(|li| li.sequence_number = 10);
+
+        let admin = Address::generate(&env);
+        let lp_token = env.register_stellar_asset_contract_v2(admin.clone()).address();
+        let reward_token = env.register_stellar_asset_contract_v2(admin.clone()).address();
+        let governance_token = Address::generate(&env);
+
+        let contract = env.register(LiquidityMiningContract, ());
+        let client = LiquidityMiningContractClient::new(&env, &contract);
+        client.initialize(&admin, &lp_token, &reward_token, &governance_token);
+
+        Ctx { env, client, contract, admin, lp_token, reward_token }
+    }
+
+    fn stake(ctx: &Ctx, user: &Address, pair_id: u32, amount: i128) {
+        token::StellarAssetClient::new(&ctx.env, &ctx.lp_token).mint(user, &amount);
+        ctx.client.provide_liquidity(user, &pair_id, &amount);
+    }
+
+    fn fund(ctx: &Ctx, amount: i128) {
+        token::StellarAssetClient::new(&ctx.env, &ctx.reward_token).mint(&ctx.contract, &amount);
+    }
+
+    fn reward_balance(ctx: &Ctx, of: &Address) -> i128 {
+        token::Client::new(&ctx.env, &ctx.reward_token).balance(of)
+    }
+
+    fn advance_blocks(ctx: &Ctx, n: u32) {
+        ctx.env.ledger().with_mut(|li| li.sequence_number += n);
+    }
+
+    #[test]
+    fn claim_is_capped_at_funded_balance() {
+        let ctx = setup();
+        let user = Address::generate(&ctx.env);
+        ctx.client.create_pair(&ctx.admin, &1, &symbol_short!("USDC_XLM"), &10, &1_000_000);
+        stake(&ctx, &user, 1, 1_000);
+        fund(&ctx, 300);
+
+        advance_blocks(&ctx, 100); // pending = 10 * 100 = 1_000 > funded 300
+        assert_eq!(ctx.client.get_pending_rewards(&user, &1), 1_000);
+
+        let paid = ctx.client.claim_rewards(&user, &1);
+        assert_eq!(paid, 300);
+        assert_eq!(reward_balance(&ctx, &user), 300);
+        assert_eq!(reward_balance(&ctx, &ctx.contract), 0);
+    }
+
+    #[test]
+    fn repeated_claims_cannot_overdraw_pool() {
+        let ctx = setup();
+        let user = Address::generate(&ctx.env);
+        ctx.client.create_pair(&ctx.admin, &1, &symbol_short!("USDC_XLM"), &10, &1_000_000);
+        stake(&ctx, &user, 1, 1_000);
+        fund(&ctx, 300);
+        advance_blocks(&ctx, 100);
+
+        ctx.client.claim_rewards(&user, &1);
+        for _ in 0..3 {
+            assert_eq!(
+                ctx.client.try_claim_rewards(&user, &1),
+                Err(Ok(LiquidityMiningError::InsufficientRewardBalance))
+            );
+        }
+        assert_eq!(reward_balance(&ctx, &user), 300);
+        assert_eq!(ctx.client.get_rewards_distributed(&1), 300);
+    }
+
+    #[test]
+    fn claims_never_exceed_pair_allocation() {
+        let ctx = setup();
+        let user = Address::generate(&ctx.env);
+        // Allocation 500 even though the contract is funded with far more.
+        ctx.client.create_pair(&ctx.admin, &1, &symbol_short!("USDC_XLM"), &10, &500);
+        stake(&ctx, &user, 1, 1_000);
+        fund(&ctx, 10_000);
+        advance_blocks(&ctx, 100);
+
+        assert_eq!(ctx.client.get_available_rewards(&1), 500);
+        assert_eq!(ctx.client.claim_rewards(&user, &1), 500);
+        assert_eq!(ctx.client.get_available_rewards(&1), 0);
+
+        advance_blocks(&ctx, 100);
+        assert_eq!(
+            ctx.client.try_claim_rewards(&user, &1),
+            Err(Ok(LiquidityMiningError::InsufficientRewardBalance))
+        );
+        assert_eq!(ctx.client.get_rewards_distributed(&1), 500);
+        assert_eq!(reward_balance(&ctx, &ctx.contract), 9_500);
+    }
+
+    #[test]
+    fn multiple_users_share_but_cannot_exceed_funded_pool() {
+        let ctx = setup();
+        let alice = Address::generate(&ctx.env);
+        let bob = Address::generate(&ctx.env);
+        ctx.client.create_pair(&ctx.admin, &1, &symbol_short!("USDC_XLM"), &10, &1_000_000);
+        stake(&ctx, &alice, 1, 1_000);
+        stake(&ctx, &bob, 1, 1_000);
+        fund(&ctx, 600);
+        advance_blocks(&ctx, 100); // each user pending = 500, together 1_000 > 600
+
+        let a = ctx.client.claim_rewards(&alice, &1);
+        let b = ctx.client.claim_rewards(&bob, &1);
+        assert_eq!(a, 500);
+        assert_eq!(b, 100);
+        assert_eq!(a + b, 600);
+        assert_eq!(reward_balance(&ctx, &ctx.contract), 0);
+        assert!(ctx.client.try_claim_rewards(&alice, &1).is_err());
+    }
+
+    #[test]
+    fn claim_with_unfunded_pool_fails_cleanly() {
+        let ctx = setup();
+        let user = Address::generate(&ctx.env);
+        ctx.client.create_pair(&ctx.admin, &1, &symbol_short!("USDC_XLM"), &10, &1_000_000);
+        stake(&ctx, &user, 1, 1_000);
+        advance_blocks(&ctx, 100);
+
+        assert_eq!(
+            ctx.client.try_claim_rewards(&user, &1),
+            Err(Ok(LiquidityMiningError::InsufficientRewardBalance))
+        );
+        assert_eq!(ctx.client.get_rewards_distributed(&1), 0);
+    }
+}

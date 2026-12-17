@@ -409,6 +409,15 @@ impl ParametricInsuranceContract {
         let mut policy = InsuranceStorage::get_policy(&env, policy_id)
             .ok_or(InsuranceError::PolicyNotFound)?;
 
+        // Idempotency guard: a trigger can be settled at most once. A retried
+        // settlement (keeper retry, duplicate submission, or a second caller
+        // racing the first) is rejected before any oracle read or transfer.
+        if InsuranceStorage::is_payout_settled(&env, policy_id)
+            || policy.status == PolicyStatus::Claimed
+        {
+            return Err(InsuranceError::AlreadyClaimed);
+        }
+
         if policy.status != PolicyStatus::Active {
             return Err(InsuranceError::PolicyNotActive);
         }
@@ -454,17 +463,19 @@ impl ParametricInsuranceContract {
 
         // ── Trigger fired: execute automatic payout ──────────────────────────
 
+        let now = env.ledger().timestamp();
+
         let pool_token = InsuranceStorage::get_pool_token(&env)
             .ok_or(InsuranceError::NotInitialized)?;
 
-        let token_client = token::Client::new(&env, &pool_token);
-        token_client.transfer(
-            &env.current_contract_address(),
-            &policy.policyholder,
-            &policy.coverage_amount,
-        );
+        // Checks-effects-interactions: record the settlement, mark the policy
+        // claimed and update pool accounting *before* the token transfer, so a
+        // re-entrant or retried call observes the settled state and is rejected.
+        InsuranceStorage::mark_payout_settled(&env, policy_id);
 
-        // Update pool accounting
+        policy.status = PolicyStatus::Claimed;
+        InsuranceStorage::set_policy(&env, &policy);
+
         let mut pool = InsuranceStorage::get_pool(&env);
         pool.total_liquidity = pool.total_liquidity.saturating_sub(policy.coverage_amount);
         pool.reserved_liquidity = pool.reserved_liquidity.saturating_sub(policy.coverage_amount);
@@ -472,9 +483,12 @@ impl ParametricInsuranceContract {
         pool.active_policies = pool.active_policies.saturating_sub(1);
         InsuranceStorage::set_pool(&env, &pool);
 
-        // Mark policy as claimed
-        policy.status = PolicyStatus::Claimed;
-        InsuranceStorage::set_policy(&env, &policy);
+        let token_client = token::Client::new(&env, &pool_token);
+        token_client.transfer(
+            &env.current_contract_address(),
+            &policy.policyholder,
+            &policy.coverage_amount,
+        );
 
         env.events().publish(
             (symbol_short!("trig_act"),),
@@ -535,6 +549,11 @@ impl ParametricInsuranceContract {
     // =========================================================================
     // View functions
     // =========================================================================
+
+    /// Whether the payout for `policy_id` has already been settled.
+    pub fn is_payout_settled(env: Env, policy_id: u64) -> bool {
+        InsuranceStorage::is_payout_settled(&env, policy_id)
+    }
 
     pub fn get_policy(env: Env, policy_id: u64) -> Option<InsurancePolicy> {
         InsuranceStorage::get_policy(&env, policy_id)

@@ -16,10 +16,12 @@ mod storage_keys {
     pub const USER_LP_STAKE: Symbol = symbol_short!("u_lp"); // User LP balances
     pub const USER_LOCKED_REWARDS: Symbol = symbol_short!("u_locked"); // User locked rewards for governance
     pub const TOTAL_LP_STAKED: Symbol = symbol_short!("total_lp");
-    pub const LAST_REWARD_BLOCK: Symbol = symbol_short!("last_reward");
+    pub const LAST_REWARD_BLOCK: Symbol = symbol_short!("last_rwd");
     pub const MULTIPLIER_CONFIG: Symbol = symbol_short!("mult_cfg");
     pub const PAIR_LIST: Symbol = symbol_short!("pair_list");
     pub const INITIALIZED: Symbol = symbol_short!("init");
+    /// Per-pair total of rewards already paid out: (PAIR_DISTRIBUTED, pair_id) -> i128
+    pub const PAIR_DISTRIBUTED: Symbol = symbol_short!("pair_dist");
 }
 
 #[contracterror]
@@ -222,11 +224,11 @@ impl LiquidityMiningContract {
 
         let pair_config = PairConfig {
             pair_id,
-            pair_symbol,
+            pair_symbol: pair_symbol.clone(),
             emissions_per_block,
             total_allocated,
             accumulated_reward_per_share: 0,
-            last_update_block: current_block,
+            last_update_block: current_block as u64,
             active: true,
         };
 
@@ -449,8 +451,12 @@ impl LiquidityMiningContract {
             return Err(LiquidityMiningError::NoRewardsToClaim);
         }
 
+        // Pay out first: the claim is capped at the funded reward balance, so
+        // governance power is derived from what was actually paid.
+        let claimed = Self::claim_rewards_internal(&env, user.clone(), pair_id, pending_reward)?;
+
         // 50% of the reward is locked for governance
-        let governance_amount = pending_reward / 2;
+        let governance_amount = claimed / 2;
 
         // Store locked governance power
         let locked_key = (symbol_short!("locked"), user.clone());
@@ -461,9 +467,6 @@ impl LiquidityMiningContract {
             .unwrap_or(0);
         locked_rewards += governance_amount;
         env.storage().persistent().set(&locked_key, &locked_rewards);
-
-        // Claim the remaining 50% normally
-        Self::claim_rewards_internal(&env, user.clone(), pair_id, pending_reward)?;
 
         env.events().publish(
             (symbol_short!("gov_lock"),),
@@ -565,6 +568,19 @@ impl LiquidityMiningContract {
         Ok(apy_basis_points as u32)
     }
 
+    /// Total rewards already paid out for a pair.
+    pub fn get_rewards_distributed(env: Env, pair_id: u32) -> Result<i128, LiquidityMiningError> {
+        Self::require_initialized(&env)?;
+        Ok(Self::rewards_distributed(&env, pair_id))
+    }
+
+    /// Rewards still claimable for a pair: the unpaid part of its allocation,
+    /// further limited by the reward tokens actually held by the contract.
+    pub fn get_available_rewards(env: Env, pair_id: u32) -> Result<i128, LiquidityMiningError> {
+        Self::require_initialized(&env)?;
+        Self::available_rewards(&env, pair_id)
+    }
+
     /// Get list of all active pairs
     pub fn get_pairs(env: Env) -> Result<Vec<u32>, LiquidityMiningError> {
         Self::require_initialized(&env)?;
@@ -587,6 +603,38 @@ impl LiquidityMiningContract {
         Ok(())
     }
 
+    fn rewards_distributed(env: &Env, pair_id: u32) -> i128 {
+        env.storage()
+            .persistent()
+            .get(&(storage_keys::PAIR_DISTRIBUTED, pair_id))
+            .unwrap_or(0)
+    }
+
+    fn available_rewards(env: &Env, pair_id: u32) -> Result<i128, LiquidityMiningError> {
+        let pair_key = (symbol_short!("pair"), pair_id);
+        let pair_config: PairConfig = env
+            .storage()
+            .persistent()
+            .get(&pair_key)
+            .ok_or(LiquidityMiningError::InvalidPair)?;
+
+        let reward_token: Address = env
+            .storage()
+            .instance()
+            .get(&storage_keys::REWARD_TOKEN)
+            .ok_or(LiquidityMiningError::NotInitialized)?;
+        let funded = soroban_sdk::token::Client::new(env, &reward_token)
+            .balance(&env.current_contract_address());
+
+        let unpaid_allocation =
+            (pair_config.total_allocated - Self::rewards_distributed(env, pair_id)).max(0);
+
+        Ok(unpaid_allocation.min(funded).max(0))
+    }
+
+    /// Pay out `pending_reward`, capped at the rewards actually available
+    /// (unpaid pair allocation and funded contract balance). Returns the
+    /// amount paid. Repeated claims can never overdraw the reward pool.
     fn claim_rewards_internal(
         env: &Env,
         user: Address,
@@ -597,24 +645,12 @@ impl LiquidityMiningContract {
             return Ok(0);
         }
 
-        let reward_token: Address = env
-            .storage()
-            .instance()
-            .get(&storage_keys::REWARD_TOKEN)
-            .ok_or(LiquidityMiningError::NotInitialized)?;
-
-        let token_client = soroban_sdk::token::Client::new(env, &reward_token);
-
-        // Check if contract has enough reward balance
-        let contract_balance = token_client.balance(&env.current_contract_address());
-        if contract_balance < pending_reward {
+        let available = Self::available_rewards(env, pair_id)?;
+        if available <= 0 {
             return Err(LiquidityMiningError::InsufficientRewardBalance);
         }
+        let payout = pending_reward.min(available);
 
-        // Transfer reward tokens to user
-        token_client.transfer(&env.current_contract_address(), &user, &pending_reward);
-
-        // Update reward debt
         let stake_key = (symbol_short!("lp_stake"), user.clone(), pair_id);
         let mut user_stake: LPStake = env
             .storage()
@@ -622,21 +658,37 @@ impl LiquidityMiningContract {
             .get(&stake_key)
             .ok_or(LiquidityMiningError::InvalidPair)?;
 
-        user_stake.reward_debt += pending_reward;
+        // Effects before the transfer.
+        user_stake.reward_debt += payout;
         env.storage().persistent().set(&stake_key, &user_stake);
+        env.storage().persistent().set(
+            &(storage_keys::PAIR_DISTRIBUTED, pair_id),
+            &(Self::rewards_distributed(env, pair_id) + payout),
+        );
+
+        let reward_token: Address = env
+            .storage()
+            .instance()
+            .get(&storage_keys::REWARD_TOKEN)
+            .ok_or(LiquidityMiningError::NotInitialized)?;
+        soroban_sdk::token::Client::new(env, &reward_token).transfer(
+            &env.current_contract_address(),
+            &user,
+            &payout,
+        );
 
         env.events().publish(
             (symbol_short!("reward_cl"),),
             RewardsClaimed {
                 user,
                 pair_id,
-                reward_amount: pending_reward,
+                reward_amount: payout,
                 governance_locked: 0,
                 timestamp: env.ledger().timestamp(),
             },
         );
 
-        Ok(pending_reward)
+        Ok(payout)
     }
 
     fn calculate_pending_reward(
@@ -668,13 +720,15 @@ impl LiquidityMiningContract {
             return Ok(0);
         }
 
-        let blocks_since_last_claim = env.ledger().sequence() - pair_config.last_update_block;
+        let blocks_since_last_claim =
+            (env.ledger().sequence() as u64).saturating_sub(pair_config.last_update_block);
         let reward_per_block = pair_config.emissions_per_block;
-        let user_reward_share = (user_stake.lp_balance * reward_per_block * blocks_since_last_claim) / total_staked;
+        let user_reward_share =
+            (user_stake.lp_balance * reward_per_block * blocks_since_last_claim as i128) / total_staked;
 
         // Apply bonus multiplier if applicable
         let multiplier = Self::get_bonus_multiplier(&env, user_stake.bonus_multiplier_tier)?;
-        let final_reward = (user_reward_share * multiplier) / 100;
+        let final_reward = (user_reward_share * multiplier as i128) / 100;
 
         Ok(final_reward - user_stake.reward_debt)
     }
@@ -687,7 +741,7 @@ impl LiquidityMiningContract {
             .get(&pair_key)
             .ok_or(LiquidityMiningError::InvalidPair)?;
 
-        pair_config.last_update_block = env.ledger().sequence();
+        pair_config.last_update_block = env.ledger().sequence() as u64;
         env.storage().persistent().set(&pair_key, &pair_config);
 
         Ok(())
