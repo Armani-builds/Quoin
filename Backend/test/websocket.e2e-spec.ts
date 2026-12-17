@@ -95,7 +95,8 @@ describe('WebSocket Presence (e2e)', () => {
   beforeEach(async () => {
     await redisCleanup([
       'presence:online',
-      'room:test-room:users',
+      'room:user-1:users',
+      'room:user-2:users',
       'user:user-1:rooms',
       'user:user-1:sockets',
       'user:user-1:heartbeat',
@@ -133,7 +134,7 @@ describe('WebSocket Presence (e2e)', () => {
     client1 = createSocket(port, 'user-1');
     await waitForEvent<any>(client1, 'presence:update');
 
-    client1.emit('join-room', 'test-room');
+    client1.emit('join-room', 'user-1');
     await sleep(300);
 
     client1.disconnect();
@@ -147,34 +148,55 @@ describe('WebSocket Presence (e2e)', () => {
     );
 
     expect(recovery).toBeDefined();
-    expect(recovery.rooms).toContain('test-room');
+    expect(recovery.rooms).toContain('user-1');
     expect(recovery.userId).toBe('user-1');
     expect(recovery.version).toBeDefined();
 
     client1.disconnect();
   }, 15000);
 
-  it('should prevent duplicate presence for the same user joining the same room', async () => {
+  it('should allow an authenticated user to rejoin their own room without duplicate presence', async () => {
     client1 = createSocket(port, 'user-1');
     await waitForEvent<any>(client1, 'presence:update');
 
-    client1.emit('join-room', 'test-room');
+    client1.emit('join-room', 'user-1');
     await sleep(300);
 
     const redisClient = createClient({ url: REDIS_URL });
     await redisClient.connect();
-    const membersBefore = await redisClient.sCard('room:test-room:users');
+    const membersBefore = await redisClient.sCard('room:user-1:users');
 
-    client1.emit('join-room', 'test-room');
+    client1.emit('join-room', 'user-1');
     await sleep(200);
 
-    const membersAfter = await redisClient.sCard('room:test-room:users');
+    const membersAfter = await redisClient.sCard('room:user-1:users');
     await redisClient.quit();
 
     expect(membersBefore).toBe(1);
     expect(membersAfter).toBe(1);
 
     client1.disconnect();
+  }, 10000);
+
+  it("should reject joining another user's room", async () => {
+    client1 = createSocket(port, 'user-1');
+    await waitForEvent<any>(client1, 'presence:update');
+    const rejection = waitForEvent<any>(client1, 'room:error');
+
+    client1.emit('join-room', 'user-2');
+
+    await expect(rejection).resolves.toEqual({
+      message: "Cannot join another user's room",
+    });
+
+    const redisClient = createClient({ url: REDIS_URL });
+    await redisClient.connect();
+    const roomMembers = await redisClient.sMembers('room:user-2:users');
+    const userRooms = await redisClient.sMembers('user:user-1:rooms');
+    await redisClient.quit();
+
+    expect(roomMembers).not.toContain('user-1');
+    expect(userRooms).not.toContain('user-2');
   }, 10000);
 
   it('should clean up stale state reliably on disconnect', async () => {
@@ -197,30 +219,30 @@ describe('WebSocket Presence (e2e)', () => {
 
   it('should emit presence:update to room with correlation metadata', async () => {
     client1 = createSocket(port, 'user-1');
-    client2 = createSocket(port, 'user-2');
+    client2 = createSocket(port, 'user-1');
     await waitForEvent<any>(client1, 'presence:update');
     await waitForEvent<any>(client2, 'presence:update');
     await sleep(200);
 
-    // Listen for join event from user-2
+    // Listen for the second socket's join event.
     const observerPromise = new Promise<any>((resolve) => {
       client1!.on('presence:update', (payload: any) => {
-        if (payload.event === 'join' && payload.userId === 'user-2') {
+        if (payload.event === 'join' && payload.userId === 'user-1') {
           resolve(payload);
         }
       });
       setTimeout(() => resolve(null), 5000);
     });
 
-    client2.emit('join-room', 'test-room');
+    client2.emit('join-room', 'user-1');
     const payload = await observerPromise;
 
     expect(payload).toBeDefined();
-    expect(payload.roomId).toBe('test-room');
+    expect(payload.roomId).toBe('user-1');
     expect(payload.event).toBe('join');
     expect(payload.correlationId).toBeDefined();
     expect(payload.timestamp).toBeDefined();
-    expect(payload.users).toContain('user-2');
+    expect(payload.users).toContain('user-1');
 
     client1.disconnect();
     client2.disconnect();
@@ -254,7 +276,7 @@ describe('WebSocket Presence (e2e)', () => {
     client1 = createSocket(port, 'user-1');
     await waitForEvent<any>(client1, 'presence:update');
 
-    client1.emit('join-room', 'test-room');
+    client1.emit('join-room', 'user-1');
     await sleep(300);
 
     // Simulate rapid reconnect: disconnect and immediately open a new socket
@@ -268,12 +290,12 @@ describe('WebSocket Presence (e2e)', () => {
       'presence:room_recovery',
     );
     expect(recovery).toBeDefined();
-    expect(recovery.rooms).toContain('test-room');
+    expect(recovery.rooms).toContain('user-1');
 
     // Verify the room still has exactly one user.
     const redisClient = createClient({ url: REDIS_URL });
     await redisClient.connect();
-    const users = await redisClient.sMembers('room:test-room:users');
+    const users = await redisClient.sMembers('room:user-1:users');
     await redisClient.quit();
 
     expect(users).toContain('user-1');
@@ -362,9 +384,9 @@ describe('WebSocket Presence (e2e)', () => {
 
     await sleep(200);
 
-    // Room join should have correlationId
+    // The authenticated user can join their own room, with correlationId.
     const joinPromise = new Promise<any>((resolve) => {
-      client1!.on('presence:update', (payload: any) => {
+      client2!.on('presence:update', (payload: any) => {
         if (payload.event === 'join' && payload.userId === 'user-2') {
           resolve(payload);
         }
@@ -372,7 +394,7 @@ describe('WebSocket Presence (e2e)', () => {
       setTimeout(() => resolve(null), 5000);
     });
 
-    client2.emit('join-room', 'test-room');
+    client2.emit('join-room', 'user-2');
     const joinPayload = await joinPromise;
     expect(joinPayload).toBeDefined();
     expect(joinPayload.correlationId).toBeDefined();

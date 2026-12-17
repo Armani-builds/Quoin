@@ -260,6 +260,13 @@ export class WebsocketGateway
       return;
     }
 
+    if (roomId !== userId) {
+      client.emit('room:error', {
+        message: "Cannot join another user's room",
+      });
+      return;
+    }
+
     const correlationId = randomUUID();
     const namespace = (client.nsp as any)?.name || '/';
 
