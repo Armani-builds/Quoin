@@ -1,11 +1,8 @@
 #![no_std]
-use soroban_sdk::{
-    contract, contractimpl, contracttype, symbol_short, Address, Env, Symbol,
-};
 use shared::events::{
-    extended_topics,
-    TcrApplicationEvent, TcrChallengedEvent, TcrVotedEvent, TcrResolvedEvent,
+    extended_topics, TcrApplicationEvent, TcrChallengedEvent, TcrResolvedEvent, TcrVotedEvent,
 };
+use soroban_sdk::{contract, contractimpl, contracttype, symbol_short, Address, Env, Symbol};
 
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -160,6 +157,13 @@ impl TCRContract {
             "Voting period ended"
         );
 
+        // Prevent duplicate votes: one voter record per (voter, challenge).
+        // Re-voting would otherwise inflate tallies and allow double-counting.
+        let key = (voter.clone(), challenge_id);
+        if env.storage().instance().has(&key) {
+            panic!("Already voted");
+        }
+
         if side {
             challenge.votes_for += amount;
         } else {
@@ -167,12 +171,7 @@ impl TCRContract {
         }
 
         env.storage().instance().set(&challenge_id, &challenge);
-
-        let key = (voter.clone(), challenge_id);
-        let current_stake: i128 = env.storage().instance().get(&key).unwrap_or(0);
-        env.storage()
-            .instance()
-            .set(&key, &(current_stake + amount));
+        env.storage().instance().set(&key, &amount);
 
         env.events().publish(
             (extended_topics::TCR_VOTED,),
@@ -254,5 +253,59 @@ impl TCRContract {
                 timestamp: env.ledger().timestamp(),
             },
         );
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use soroban_sdk::testutils::Address as _;
+    use soroban_sdk::{symbol_short, Address, Env};
+
+    fn setup() -> (Env, TCRContractClient<'static>, Address, Address) {
+        let env = Env::default();
+        env.mock_all_auths();
+        let id = env.register_contract(None, TCRContract);
+        let client = TCRContractClient::new(&env, &id);
+        let applicant = Address::generate(&env);
+        let challenger = Address::generate(&env);
+        (env, client, applicant, challenger)
+    }
+
+    #[test]
+    fn duplicate_vote_is_rejected_and_tally_unchanged() {
+        let (env, client, applicant, challenger) = setup();
+        let listing_id = client.apply(&applicant, &100i128, &symbol_short!("meta"));
+        let challenge_id = client.challenge(&challenger, &listing_id, &100i128);
+
+        let voter = Address::generate(&env);
+        client.vote(&voter, &challenge_id, &true, &10i128);
+
+        let res = client.try_vote(&voter, &challenge_id, &false, &10i128);
+        assert!(res.is_err());
+
+        let challenge: Challenge = env.as_contract(&client.address, || {
+            env.storage().instance().get(&challenge_id).unwrap()
+        });
+        assert_eq!(challenge.votes_for, 10);
+        assert_eq!(challenge.votes_against, 0);
+    }
+
+    #[test]
+    fn distinct_voters_can_vote_and_totals_update() {
+        let (env, client, applicant, challenger) = setup();
+        let listing_id = client.apply(&applicant, &100i128, &symbol_short!("meta"));
+        let challenge_id = client.challenge(&challenger, &listing_id, &100i128);
+
+        let v1 = Address::generate(&env);
+        let v2 = Address::generate(&env);
+        client.vote(&v1, &challenge_id, &true, &10i128);
+        client.vote(&v2, &challenge_id, &false, &7i128);
+
+        let challenge: Challenge = env.as_contract(&client.address, || {
+            env.storage().instance().get(&challenge_id).unwrap()
+        });
+        assert_eq!(challenge.votes_for, 10);
+        assert_eq!(challenge.votes_against, 7);
     }
 }
