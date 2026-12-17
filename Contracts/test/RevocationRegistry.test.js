@@ -24,7 +24,11 @@ describe("RevocationRegistry (Optimized)", function () {
 
     it("should unrevoke a token", async () => {
       await registry.setRevoked(tokenContract, 1, true);
-      await registry.setRevoked(tokenContract, 1, false);
+      const tx = await registry.setRevoked(tokenContract, 1, false);
+      const timestamp = await time.latest();
+      await expect(tx)
+        .to.emit(registry, "RevocationSetWithReason")
+        .withArgs(tokenContract, 1, false, 0n, timestamp, "");
       expect(await registry.isRevoked(tokenContract, 1)).to.equal(false);
       expect(await registry.revokedCount(tokenContract)).to.equal(0n);
     });
@@ -104,7 +108,23 @@ describe("RevocationRegistry (Optimized)", function () {
     it("should batch unrevoke tokens", async () => {
       const ids = [1, 2, 3];
       await registry.batchRevoke(tokenContract, ids);
-      await registry.batchUnrevoke(tokenContract, [1, 3]);
+      const tx = await registry.batchUnrevoke(tokenContract, [1, 3]);
+      const receipt = await tx.wait();
+      const timestamp = BigInt((await ethers.provider.getBlock(receipt.blockNumber)).timestamp);
+      const detailedEvents = receipt.logs
+        .map((log) => registry.interface.parseLog(log))
+        .filter((event) => event && event.name === "RevocationSetWithReason");
+      expect(detailedEvents.map(({ args }) => [
+        args.tokenContract,
+        args.tokenId,
+        args.revoked,
+        args.expiry,
+        args.timestamp,
+        args.reason,
+      ])).to.deep.equal([
+        [tokenContract, 1n, false, 0n, timestamp, ""],
+        [tokenContract, 3n, false, 0n, timestamp, ""],
+      ]);
       expect(await registry.isRevoked(tokenContract, 1)).to.equal(false);
       expect(await registry.isRevoked(tokenContract, 2)).to.equal(true);
       expect(await registry.isRevoked(tokenContract, 3)).to.equal(false);
