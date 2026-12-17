@@ -29,7 +29,7 @@ contract CredentialReceiverProbe is IERC721Receiver {
         address operator,
         address from,
         uint256 tokenId,
-        bytes caldata
+        bytes calldata
     ) external override returns (bytes4) {
         // Only the configured credential contract may deliver tokens to this probe.
         require(msg.sender == address(credential), "probe: unauthorized sender");
