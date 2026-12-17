@@ -40,6 +40,11 @@ contract MultisigTreasury {
     // case comfortably inside a block.
     uint public constant MAX_BATCH_SIZE = 20;
 
+    // Minimum wei a plain external transfer proposal may carry. Zero-value
+    // transfers move no funds and only add proposal noise, so they are rejected
+    // at submission and re-checked at execution (CT-13).
+    uint public constant MIN_TRANSFER_VALUE = 1;
+
     address[] public owners;
     mapping(address => bool) public isOwner;
     uint public required;
@@ -363,6 +368,18 @@ contract MultisigTreasury {
     }
 
     function _submitTransaction(address _to, uint _value, bytes memory _data) internal returns (uint) {
+        // The treasury supports exactly one asset class (native coin) and every
+        // proposal must move it somewhere real: a zero-address target is never
+        // a valid destination (CT-09).
+        require(_to != address(0), "invalid recipient");
+
+        // Plain transfers (external target, no calldata) must carry at least
+        // the minimum amount. Zero-value self-calls (governance actions) and
+        // external calls carrying calldata are unaffected (CT-13).
+        if (_to != address(this) && _data.length == 0) {
+            require(_value >= MIN_TRANSFER_VALUE, "invalid transfer amount");
+        }
+
         // A pause stops new activity, except for the operations that must stay
         // reachable while paused (unpause, emergency withdrawal, freeze/unfreeze).
         require(!paused || _isPauseExempt(_to, _data), "paused");
@@ -424,6 +441,13 @@ contract MultisigTreasury {
      *      call, which is what makes a batch all-or-nothing.
      */
     function _authorizeExecution(Transaction storage txn) internal view {
+        // Defense in depth for the submission rule: a plain transfer that
+        // somehow exists with a below-minimum value can never be executed
+        // (CT-13).
+        if (txn.to != address(this) && txn.data.length == 0) {
+            require(txn.value >= MIN_TRANSFER_VALUE, "invalid transfer amount");
+        }
+
         // Classify the operation into one of its approval tiers. The self-call
         // selector is read once: a batch runs this path per member, so the
         // calldata copy is kept off the per-tier comparisons.

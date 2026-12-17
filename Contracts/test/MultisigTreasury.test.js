@@ -178,6 +178,42 @@ describe("MultisigTreasury", function () {
     expect(await treasury.isOwner(owner2.address)).to.equal(false);
     expect((await treasury.getOwners()).length).to.equal(2);
     expect(await treasury.pendingProposals()).to.equal(0n);
+  it("rejects a zero-address transfer recipient", async () => {
+    const before = await treasury.getTransactionCount();
+    await expect(
+      treasury.connect(owner0).submitTransaction(ethers.ZeroAddress, ethers.parseEther("0.5"), "0x")
+    ).to.be.revertedWith("invalid recipient");
+    // Nothing was recorded: a rejected proposal cannot be confirmed or executed later.
+    expect(await treasury.getTransactionCount()).to.equal(before);
+  });
+
+  it("rejects zero-value plain transfers but keeps zero-value governance calls working", async () => {
+    const before = await treasury.getTransactionCount();
+
+    // A plain transfer must move at least MIN_TRANSFER_VALUE wei (CT-13).
+    await expect(
+      treasury.connect(owner0).submitTransaction(recipient.address, 0n, "0x")
+    ).to.be.revertedWith("invalid transfer amount");
+    expect(await treasury.getTransactionCount()).to.equal(before);
+
+    // Zero-value self-calls (governance) are still submittable.
+    const pauseData = treasury.interface.encodeFunctionData("pause");
+    const govIdx = await submitTx(owner0, await treasury.getAddress(), 0n, pauseData);
+    await confirmBy(govIdx, owner0);
+    await treasury.connect(owner0).executeTransaction(govIdx);
+    expect((await treasury.getTransaction(govIdx)).executed).to.equal(true);
+    expect(await treasury.paused()).to.equal(true);
+  });
+
+  it("executes the smallest valid plain transfer and charges it to the windows", async () => {
+    const value = await treasury.MIN_TRANSFER_VALUE();
+    const idx = await submitTx(owner0, recipient.address, value);
+    await confirmBy(idx, owner0);
+    const before = await ethers.provider.getBalance(recipient.address);
+    await treasury.connect(owner0).executeTransaction(idx);
+    const after = await ethers.provider.getBalance(recipient.address);
+    expect(after - before).to.equal(value);
+    expect(await treasury.daySpent()).to.equal(value);
   });
 
   it("timelocks a zero-value external call carrying calldata", async () => {
