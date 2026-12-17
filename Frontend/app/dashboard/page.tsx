@@ -224,7 +224,7 @@ function SortableHeader({
   onSort: (key: SortKey) => void;
 }) {
   const isActive = activeKey === sortKey;
-  const ariaSort = isActive ? (direction === "asc" ? "ascending" : "descending") : "none";
+  const ariaSort = isActive ? (direction === "asc" ? "ascending" : "descending") : undefined;
   return (
     <th scope="col" aria-sort={ariaSort} className="px-5 py-3 font-medium">
       <button
