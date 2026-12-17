@@ -20,6 +20,7 @@ contract MultisigTreasury {
     event Paused(address indexed by);
     event Unpaused(address indexed by);
     event EmergencyWithdrawal(address indexed to, uint amount, uint remainingBalance);
+    event OwnersUpdated(address indexed added, address indexed removed);
 
     // Batch lifecycle. Every batch carries a correlation id (`batchId`) that is
     // repeated on the per-transaction event so off-chain auditors can group the
@@ -88,6 +89,11 @@ contract MultisigTreasury {
     // Monotonic counter feeding batch correlation ids. Incremented once per
     // submitted or executed batch so ids are unique per contract.
     uint public batchNonce;
+
+    // Number of submitted proposals that have not executed yet. Signer-set
+    // changes that could invalidate pending confirmation counts are rejected
+    // while this is non-zero (CT-14).
+    uint public pendingProposals;
 
     modifier onlyOwner() { require(isOwner[msg.sender], "not owner"); _; }
     modifier notFrozen() { require(!frozen, "frozen"); _; }
@@ -246,6 +252,48 @@ contract MultisigTreasury {
     }
 
     /**
+     * @notice Add a treasury signer. Adding a signer can never invalidate the
+     *         confirmation counts of outstanding proposals, so it stays allowed
+     *         while proposals are pending (CT-14).
+     * @dev Sensitive action: requires `sensitiveRequired` confirmations and
+     *      respects the timelock.
+     */
+    function addOwner(address newOwner) external {
+        require(msg.sender == address(this), "only self");
+        require(newOwner != address(0), "invalid owner");
+        require(!isOwner[newOwner], "owner exists");
+        isOwner[newOwner] = true;
+        owners.push(newOwner);
+        emit OwnersUpdated(newOwner, address(0));
+    }
+
+    /**
+     * @notice Remove a treasury signer.
+     * @dev Sensitive action. Removal could silently invalidate the pending
+     *      confirmation counts of outstanding proposals - a quorum reached
+     *      with the removed signer would still execute - so the documented
+     *      policy is to reject signer-set removals while any proposal is
+     *      pending (CT-14).
+     */
+    function removeOwner(address oldOwner) external {
+        require(msg.sender == address(this), "only self");
+        require(isOwner[oldOwner], "not owner");
+        require(owners.length - 1 >= required, "owners below required");
+        require(owners.length - 1 >= sensitiveRequired, "owners below sensitive required");
+        require(pendingProposals == 0, "pending proposals");
+        delete isOwner[oldOwner];
+        uint len = owners.length;
+        for (uint i = 0; i < len; i++) {
+            if (owners[i] == oldOwner) {
+                owners[i] = owners[len - 1];
+                owners.pop();
+                break;
+            }
+        }
+        emit OwnersUpdated(address(0), oldOwner);
+    }
+
+    /**
      * @notice Halt new treasury activity. Approved via multisig as a self-call
      *         (`required` confirmations, no timelock) so a pause can be applied
      *         quickly: pausing only ever removes capability.
@@ -320,6 +368,7 @@ contract MultisigTreasury {
         require(!paused || _isPauseExempt(_to, _data), "paused");
 
         uint minExecuteTime = block.timestamp + timelockDelay;
+        pendingProposals += 1;
         transactions.push(Transaction({ to: _to, value: _value, data: _data, executed: false, numConfirmations: 0, created: block.timestamp, minExecuteTime: minExecuteTime }));
         uint txIndex = transactions.length - 1;
         emit SubmitTransaction(msg.sender, txIndex, _to, _value, _data, minExecuteTime);
@@ -337,6 +386,9 @@ contract MultisigTreasury {
         require(_txIndex < transactions.length, "tx does not exist");
         Transaction storage txn = transactions[_txIndex];
         require(!txn.executed, "already executed");
+        // Retire the proposal from the pending set before authorization runs:
+        // a signer-removal proposal must not count itself as pending (CT-14).
+        pendingProposals -= 1;
 
         _authorizeExecution(txn);
 
@@ -385,7 +437,9 @@ contract MultisigTreasury {
         bool isSensitive = isUnpauseCall
             || selector == this.updateLimits.selector
             || selector == this.updateTimelock.selector
-            || selector == this.updateSensitiveRequired.selector;
+            || selector == this.updateSensitiveRequired.selector
+            || selector == this.addOwner.selector
+            || selector == this.removeOwner.selector;
 
         require(!frozen || isUnfreezeCall, "frozen");
         require(!paused || _isPauseExemptSelector(selector), "paused");
@@ -493,9 +547,9 @@ contract MultisigTreasury {
     /**
      * @dev Storage gap to reserve space for future state variables when upgrading
      * via a proxy pattern. Reduces storage collision risk across upgrade versions.
-     * Size: 46 slots (was 47; one further slot consumed by batchNonce, appended
-     * before this gap. `paused` is packed into the existing `frozen` slot and so
-     * consumes none).
+     * Size: 45 slots (was 46; one further slot consumed by pendingProposals,
+     * appended before this gap. `paused` is packed into the existing `frozen`
+     * slot and so consumes none).
      */
-    uint256[46] private __gap;
+    uint256[45] private __gap;
 }

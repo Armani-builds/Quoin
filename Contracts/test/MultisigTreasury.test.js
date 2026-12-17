@@ -67,6 +67,119 @@ describe("MultisigTreasury", function () {
     expect(await treasury.weekSpent()).to.equal(value);
   });
 
+  it("rejects duplicate confirmations by the same signer", async () => {
+    const idx = await submitTx(owner0, recipient.address, ethers.parseEther("0.5"));
+    await confirmBy(idx, owner0);
+    await expect(
+      treasury.connect(owner0).confirmTransaction(idx)
+    ).to.be.revertedWith("already confirmed");
+    expect((await treasury.getTransaction(idx)).numConfirmations).to.equal(1n);
+
+    // Independent signers each count exactly once.
+    await confirmBy(idx, owner1);
+    expect((await treasury.getTransaction(idx)).numConfirmations).to.equal(2n);
+  });
+
+  it("freezes proposal details between confirmation and execution", async () => {
+    const value = ethers.parseEther("0.5");
+    const before = await ethers.provider.getBalance(recipient.address);
+    const idx = await submitTx(owner0, recipient.address, value);
+    const submitted = await treasury.getTransaction(idx);
+
+    await confirmBy(idx, owner0, owner1);
+    const confirmed = await treasury.getTransaction(idx);
+    expect(confirmed.to).to.equal(submitted.to);
+    expect(confirmed.value).to.equal(submitted.value);
+    expect(confirmed.data).to.equal(submitted.data);
+
+    await treasury.connect(owner0).executeTransaction(idx);
+    const executed = await treasury.getTransaction(idx);
+    // Execution used the exact recipient and amount originally proposed.
+    expect(executed.to).to.equal(recipient.address);
+    expect(executed.value).to.equal(value);
+    expect(executed.executed).to.equal(true);
+    const after = await ethers.provider.getBalance(recipient.address);
+    expect(after - before).to.equal(value);
+  });
+
+  it("enforces the confirmation threshold one below, exactly at, and above the count", async () => {
+    const value = ethers.parseEther("3"); // above the 2 ETH threshold -> `required` tier
+    const idx = await submitTx(owner0, recipient.address, value);
+
+    // One below the required count: rejected.
+    await confirmBy(idx, owner0);
+    await expect(treasury.connect(owner0).executeTransaction(idx)).to.be.revertedWith(
+      "insufficient confirmations for large tx"
+    );
+
+    // Exactly the required count: authorized (timelock still applies).
+    await confirmBy(idx, owner1);
+    await expect(treasury.connect(owner0).executeTransaction(idx)).to.be.revertedWith(
+      "timelock not elapsed"
+    );
+    await advanceTime(TWO_DAYS);
+    await treasury.connect(owner0).executeTransaction(idx);
+    expect((await treasury.getTransaction(idx)).executed).to.equal(true);
+
+    // Above the required count: a fresh proposal with three confirmations also executes.
+    const idx2 = await submitTx(owner0, recipient.address, value);
+    await confirmBy(idx2, owner0, owner1, owner2);
+    await advanceTime(THREE_DAYS); // elapsed timelock and rolled spending windows
+    await treasury.connect(owner0).executeTransaction(idx2);
+    expect((await treasury.getTransaction(idx2)).executed).to.equal(true);
+  });
+
+  it("adds a signer through the sensitive self-call path", async () => {
+    await expect(
+      treasury.connect(owner0).addOwner(recipient.address)
+    ).to.be.revertedWith("only self");
+
+    const data = treasury.interface.encodeFunctionData("addOwner", [recipient.address]);
+    const idx = await submitTx(owner0, await treasury.getAddress(), 0n, data);
+    await confirmBy(idx, owner0, owner1);
+    await expect(treasury.connect(owner0).executeTransaction(idx)).to.be.revertedWith(
+      "insufficient confirmations for sensitive action"
+    );
+    await confirmBy(idx, owner2);
+    await expect(treasury.connect(owner0).executeTransaction(idx)).to.be.revertedWith(
+      "timelock not elapsed"
+    );
+    await advanceTime(TWO_DAYS);
+    await treasury.connect(owner0).executeTransaction(idx);
+
+    expect((await treasury.getOwners()).length).to.equal(4);
+    expect(await treasury.isOwner(recipient.address)).to.equal(true);
+  });
+
+  it("blocks signer removal while proposals are pending and allows it afterwards", async () => {
+    treasury = await deployTreasury({ required: 2, sensitiveRequired: 2 });
+    await owner0.sendTransaction({ to: await treasury.getAddress(), value: ethers.parseEther("5") });
+
+    await expect(
+      treasury.connect(owner0).removeOwner(owner2.address)
+    ).to.be.revertedWith("only self");
+
+    // An outstanding proposal blocks signer-set changes (documented policy).
+    const pending = await submitTx(owner0, recipient.address, ethers.parseEther("0.5"));
+    const removalData = treasury.interface.encodeFunctionData("removeOwner", [owner2.address]);
+    const idx = await submitTx(owner0, await treasury.getAddress(), 0n, removalData);
+    await confirmBy(idx, owner0, owner1);
+    await advanceTime(TWO_DAYS);
+    await expect(treasury.connect(owner0).executeTransaction(idx)).to.be.revertedWith(
+      "pending proposals"
+    );
+    expect((await treasury.getTransaction(idx)).executed).to.equal(false);
+    expect(await treasury.isOwner(owner2.address)).to.equal(true);
+
+    // Once nothing else is pending, the removal executes cleanly.
+    await confirmBy(pending, owner0);
+    await treasury.connect(owner0).executeTransaction(pending);
+    await treasury.connect(owner0).executeTransaction(idx);
+    expect(await treasury.isOwner(owner2.address)).to.equal(false);
+    expect((await treasury.getOwners()).length).to.equal(2);
+    expect(await treasury.pendingProposals()).to.equal(0n);
+  });
+
   it("timelocks a zero-value external call carrying calldata", async () => {
     const data = "0x095ea7b3" + "00".repeat(64); // approve(address,uint256)
     const idx = await submitTx(owner0, recipient.address, 0n, data);
