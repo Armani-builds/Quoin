@@ -8,8 +8,22 @@ export class IdempotencyService {
   /**
    * Stable stringification for consistent hashing
    */
-  private stableStringify(obj: any): string {
-    return JSON.stringify(obj, Object.keys(obj).sort());
+  private stableStringify(value: any): string {
+    return JSON.stringify(value, (_key, nestedValue) => {
+      if (
+        nestedValue === null ||
+        typeof nestedValue !== 'object' ||
+        Array.isArray(nestedValue)
+      ) {
+        return nestedValue;
+      }
+
+      return Object.fromEntries(
+        Object.keys(nestedValue)
+          .sort()
+          .map((key): [string, any] => [key, nestedValue[key]]),
+      );
+    });
   }
 
   /**
