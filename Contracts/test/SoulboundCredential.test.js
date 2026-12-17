@@ -123,6 +123,71 @@ describe("SoulboundCredential", function () {
       await expect(sbt.revokeWithReason(TOKEN_ID, "attempted again"))
         .to.be.revertedWith("SBT: credential already revoked");
     });
+
+    // A reasoned revocation must carry a meaningful reason (CT-02)
+    it("should revert revokeWithReason with an empty reason and leave the credential valid", async () => {
+      await sbt.issue(alice.address, TOKEN_ID, FUTURE);
+      await expect(sbt.revokeWithReason(TOKEN_ID, ""))
+        .to.be.revertedWith("SBT: revocation reason required");
+      expect(await sbt.isRevoked(TOKEN_ID)).to.equal(false);
+      expect(await sbt.valid(TOKEN_ID)).to.equal(true);
+    });
+
+    it("should revert revokeWithReason with a whitespace-only reason", async () => {
+      await sbt.issue(alice.address, TOKEN_ID, FUTURE);
+      const blankReasons = [
+        " ", "   ", "\t", "\n", "\r\n", " \t\n\v\f\r ",
+        "\u00A0", "\u3000", " \t\u3000\n", "\uFEFF",
+        "\u2000\u200A", "\u2028\u2029", "\u1680\u202F\u205F",
+      ];
+      for (const reason of blankReasons) {
+        expect(reason.trim()).to.equal(""); // same whitespace set as JS trim()
+        await expect(sbt.revokeWithReason(TOKEN_ID, reason))
+          .to.be.revertedWith("SBT: revocation reason required");
+      }
+      expect(await sbt.isRevoked(TOKEN_ID)).to.equal(false);
+    });
+
+    it("should store a reason with surrounding whitespace verbatim", async () => {
+      await sbt.issue(alice.address, TOKEN_ID, FUTURE);
+      await sbt.revokeWithReason(TOKEN_ID, "  fraud  ");
+      const [isRevoked, , reason] = await sbt.revocationRecord(TOKEN_ID);
+      expect(isRevoked).to.equal(true);
+      expect(reason).to.equal("  fraud  ");
+    });
+
+    it("should accept non-ASCII reasons and store them verbatim", async () => {
+      // "\u200B" (zero-width space) and "\u0085" (NEL) are content for JS trim()
+      const reasons = ["révoqué", "é", "\u3000é", "\u200B", "\u0085"];
+      for (const [i, reason] of reasons.entries()) {
+        expect(reason.trim()).to.not.equal("");
+        const tokenId = 100 + i;
+        await sbt.issue(alice.address, tokenId, FUTURE);
+        await sbt.revokeWithReason(tokenId, reason);
+        const [isRevoked, , stored] = await sbt.revocationRecord(tokenId);
+        expect(isRevoked).to.equal(true);
+        expect(stored).to.equal(reason);
+      }
+    });
+
+    it("should keep the default reason for revoke and revokeBatch", async () => {
+      await sbt.issue(alice.address, TOKEN_ID, FUTURE);
+      await sbt.issue(alice.address, 2, FUTURE);
+      await sbt.revoke(TOKEN_ID);
+      await sbt.revokeBatch([2]);
+      const [, , reason] = await sbt.revocationRecord(TOKEN_ID);
+      const [, , batchReason] = await sbt.revocationRecord(2);
+      expect(reason).to.equal("revoked by issuer");
+      expect(batchReason).to.equal("revoked by issuer");
+    });
+
+    it("should check access and token existence before the reason", async () => {
+      await sbt.issue(alice.address, TOKEN_ID, FUTURE);
+      await expect(sbt.connect(alice).revokeWithReason(TOKEN_ID, ""))
+        .to.be.revertedWith("Ownable: caller is not the owner");
+      await expect(sbt.revokeWithReason(999, ""))
+        .to.be.revertedWith("SBT: token does not exist");
+    });
   });
 
   // ── Expiration ────────────────────────────────────────────────────────
