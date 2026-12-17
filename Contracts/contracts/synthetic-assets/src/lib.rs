@@ -228,8 +228,11 @@ impl SyntheticAssetsContract {
         // first so any reentrant observation of this contract's state
         // already reflects the ownership change before the token
         // movement settles (PR #802 hardening).
-        TokenClient::new(&env, &config.collateral_token)
-            .transfer(&owner, &env.current_contract_address(), &collateral_amount);
+        TokenClient::new(&env, &config.collateral_token).transfer(
+            &owner,
+            &env.current_contract_address(),
+            &collateral_amount,
+        );
 
         env.events().publish(
             (extended_topics::CDP_OPENED,),
@@ -342,8 +345,7 @@ impl SyntheticAssetsContract {
                 // processes decide what to do next.
                 cdp.collateral_ratio = 0;
             } else {
-                let collateral_usd =
-                    cdp.collateral_amount * 1_000_000 / config.oracle_price;
+                let collateral_usd = cdp.collateral_amount * 1_000_000 / config.oracle_price;
                 cdp.collateral_ratio = collateral_usd * 10000 / cdp.minted_amount;
             }
         } else {
@@ -409,8 +411,7 @@ impl SyntheticAssetsContract {
             if config.oracle_price <= 0 {
                 cdp.collateral_ratio = 0;
             } else {
-                let collateral_usd =
-                    cdp.collateral_amount * 1_000_000 / config.oracle_price;
+                let collateral_usd = cdp.collateral_amount * 1_000_000 / config.oracle_price;
                 cdp.collateral_ratio = collateral_usd * 10000 / cdp.minted_amount;
             }
         }
@@ -418,8 +419,11 @@ impl SyntheticAssetsContract {
         env.storage().persistent().set(&cdp_key, &cdp);
 
         // Interaction: pull additional collateral from owner into the contract.
-        TokenClient::new(&env, &config.collateral_token)
-            .transfer(&owner, &env.current_contract_address(), &amount);
+        TokenClient::new(&env, &config.collateral_token).transfer(
+            &owner,
+            &env.current_contract_address(),
+            &amount,
+        );
 
         env.events().publish(
             (extended_topics::COLLATERAL_ADDED,),
@@ -471,8 +475,7 @@ impl SyntheticAssetsContract {
         } else if config.oracle_price <= 0 {
             0
         } else {
-            let collateral_usd =
-                cdp.collateral_amount * 1_000_000 / config.oracle_price;
+            let collateral_usd = cdp.collateral_amount * 1_000_000 / config.oracle_price;
             collateral_usd * 10000 / cdp.minted_amount
         };
         if live_cratio >= config.liq_cratio {
