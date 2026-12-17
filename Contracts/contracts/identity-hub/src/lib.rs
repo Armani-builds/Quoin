@@ -22,6 +22,8 @@ mod keys {
     pub const HUB_CNT:   Symbol = symbol_short!("hub_cnt");
     pub const DISC_CNT:  Symbol = symbol_short!("disc_cnt");
     pub const DISCLOSRS: Symbol = symbol_short!("disclosrs");
+    /// hub_id -> controller Address authorised to manage the hub
+    pub const HUB_CTRL:  Symbol = symbol_short!("hub_ctrl");
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -129,6 +131,8 @@ pub enum IdentityHubError {
     GovernanceError    = 5008,
     /// Returned when `initialize()` is called more than once.
     AlreadyInitialized = 5009,
+    /// The proposed controller is invalid (e.g. identical to the current one).
+    InvalidController  = 5010,
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -210,6 +214,9 @@ impl IdentityHubContract {
         owner_map.set(owner_did.clone(), hub_id.clone());
         env.storage().persistent().set(&keys::OWN_HUB, &owner_map);
         env.storage().persistent().set(&keys::HUB_CNT, &(count + 1));
+
+        // The account that created the hub controls it until it rotates.
+        Self::set_controller(&env, &hub_id, &caller);
 
         env.events().publish(
             (extended_topics::HUB_CREATED,),
@@ -392,6 +399,48 @@ impl IdentityHubContract {
         Self::find_hub_id(&env, &owner_did).unwrap_or_else(|| panic!("Hub not found for owner"))
     }
 
+    /// Current controller of a hub.
+    pub fn get_controller(env: Env, hub_id: Symbol) -> Result<Address, IdentityHubError> {
+        Self::load_controller(&env, &hub_id).ok_or(IdentityHubError::HubNotFound)
+    }
+
+    /// Rotate a hub's controller to `new_controller`.
+    ///
+    /// Requires authorization from **both** the current controller (`caller`,
+    /// which must match the stored controller) and `new_controller` (proving
+    /// it controls the new key/account). Any rejected rotation returns an
+    /// error before state changes, leaving the previous controller active.
+    pub fn rotate_controller(
+        env: Env,
+        caller: Address,
+        hub_id: Symbol,
+        new_controller: Address,
+    ) -> Result<(), IdentityHubError> {
+        caller.require_auth();
+
+        let current = Self::load_controller(&env, &hub_id).ok_or(IdentityHubError::HubNotFound)?;
+        if caller != current {
+            return Err(IdentityHubError::Unauthorized);
+        }
+        if new_controller == current {
+            return Err(IdentityHubError::InvalidController);
+        }
+        new_controller.require_auth();
+
+        Self::set_controller(&env, &hub_id, &new_controller);
+
+        if let Some(mut hub) = Self::load_hub(&env, &hub_id) {
+            hub.updated_at = env.ledger().timestamp();
+            Self::save_hub(&env, &hub_id, hub);
+        }
+
+        env.events().publish(
+            (symbol_short!("ctrl_rot"), hub_id),
+            (current, new_controller, env.ledger().timestamp()),
+        );
+        Ok(())
+    }
+
     pub fn get_hub_count(env: Env) -> u64 {
         env.storage().persistent().get(&keys::HUB_CNT).unwrap_or(0)
     }
@@ -423,6 +472,19 @@ impl IdentityHubContract {
     }
 
     // ── Internal helpers ──────────────────────────────────────────────────
+
+    fn load_controller(env: &Env, hub_id: &Symbol) -> Option<Address> {
+        let m: Map<Symbol, Address> = env.storage().persistent()
+            .get(&keys::HUB_CTRL).unwrap_or_else(|| Map::new(env));
+        m.get(hub_id.clone())
+    }
+
+    fn set_controller(env: &Env, hub_id: &Symbol, controller: &Address) {
+        let mut m: Map<Symbol, Address> = env.storage().persistent()
+            .get(&keys::HUB_CTRL).unwrap_or_else(|| Map::new(env));
+        m.set(hub_id.clone(), controller.clone());
+        env.storage().persistent().set(&keys::HUB_CTRL, &m);
+    }
 
     fn find_hub_id(env: &Env, owner_did: &Symbol) -> Option<Symbol> {
         let m: Map<Symbol, Symbol> = env.storage().persistent()

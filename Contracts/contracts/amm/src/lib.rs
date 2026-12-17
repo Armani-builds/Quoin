@@ -12,8 +12,8 @@ use pool::{
     liquidity_from_amounts, read_pool, require_pool, tick_to_sqrt_price, write_pool,
 };
 use position::{
-    accrue_position_fees, deindex_owner_position, delete_position, get_owner_positions,
-    mint_position, read_position, require_position, write_position,
+    accrue_position_fees, burn_position_liquidity, close_or_write_position, get_owner_positions,
+    mint_position, read_position, require_position,
 };
 
 use shared::acl::{ACL, ROLE_ADMIN, PERMISSION_PAUSE, PERMISSION_UNPAUSE, PERMISSION_NEW_POOL, PERMISSION_MGR_ACL};
@@ -117,6 +117,9 @@ pub enum AmmError {
     InvalidFeeTier = 4009,
     PositionNotFound = 4010,
     SlippageExceeded = 4011,
+    /// Pool has no reserves / liquidity (or an undefined price), so an
+    /// impermanent-loss calculation would divide by zero.
+    ZeroReserves = 4012,
 }
 
 impl From<AmmError> for soroban_sdk::Error {
@@ -132,8 +135,26 @@ impl From<&AmmError> for soroban_sdk::Error {
 }
 
 impl From<soroban_sdk::Error> for AmmError {
-    fn from(_: soroban_sdk::Error) -> Self {
-        AmmError::Unauthorized
+    fn from(e: soroban_sdk::Error) -> Self {
+        // Decode our own contract error codes so callers see the real error;
+        // anything else (host errors, foreign codes) maps to Unauthorized.
+        if !e.is_type(soroban_sdk::xdr::ScErrorType::Contract) {
+            return AmmError::Unauthorized;
+        }
+        match e.get_code() {
+            4001 => AmmError::NotInitialized,
+            4002 => AmmError::PoolAlreadyExists,
+            4003 => AmmError::PoolNotFound,
+            4004 => AmmError::InvalidTickRange,
+            4005 => AmmError::InsufficientLiquidity,
+            4006 => AmmError::InvalidAmount,
+            4008 => AmmError::Paused,
+            4009 => AmmError::InvalidFeeTier,
+            4010 => AmmError::PositionNotFound,
+            4011 => AmmError::SlippageExceeded,
+            4012 => AmmError::ZeroReserves,
+            _ => AmmError::Unauthorized,
+        }
     }
 }
 
@@ -329,7 +350,13 @@ impl AmmContract {
 
         // Compute IL at entry (should be 0, but trigger reserve if it's not)
         let pos = require_position(&env, position_id)?;
-        let il_bps = estimate_il_bps(&pos, &pool);
+        // An out-of-range first deposit leaves the pool without active
+        // reserves; there is no IL to hedge in that case.
+        let il_bps = match estimate_il_bps(&pos, &pool) {
+            Ok(v) => v,
+            Err(AmmError::ZeroReserves) => 0,
+            Err(e) => return Err(e),
+        };
         let (res_a, res_b) = compute_hedge_reserve(il_bps, actual_a, actual_b);
         pool.il_reserve_a += res_a;
         pool.il_reserve_b += res_b;
@@ -386,21 +413,24 @@ impl AmmContract {
             return Err(AmmError::SlippageExceeded);
         }
 
-        // Release hedge reserve proportionally
-        let (hedge_a, hedge_b) =
-            compute_hedge_release(&pool, liquidity_to_remove, pos.liquidity);
+        // Release the hedge reserve in proportion to this exit's share of the
+        // pool's total liquidity (not of the position), so one position can
+        // never drain reserves that back other LPs.
+        let pool_total = pool.liquidity.max(liquidity_to_remove);
+        let (hedge_a, hedge_b) = compute_hedge_release(&pool, liquidity_to_remove, pool_total);
         pool.il_reserve_a = (pool.il_reserve_a - hedge_a).max(0);
         pool.il_reserve_b = (pool.il_reserve_b - hedge_b).max(0);
         out_a += hedge_a;
         out_b += hedge_b;
 
-        // Update pool liquidity
+        // Update pool totals and the position share together, and persist
+        // both before any token leaves the contract.
         if pool.current_tick >= pos.tick_lower && pool.current_tick < pos.tick_upper {
             pool.liquidity = (pool.liquidity - liquidity_to_remove).max(0);
             pool.active_liquidity = (pool.active_liquidity - liquidity_to_remove).max(0);
         }
-
-        pos.liquidity -= liquidity_to_remove;
+        burn_position_liquidity(&env, &mut pos, liquidity_to_remove)?;
+        write_pool(&env, &pool_key, &pool);
 
         // Transfer tokens back to LP
         if out_a > 0 {
@@ -411,15 +441,6 @@ impl AmmContract {
             let tok = token::Client::new(&env, &pool.token_b);
             tok.transfer(&env.current_contract_address(), &caller, &out_b);
         }
-
-        if pos.liquidity == 0 {
-            delete_position(&env, position_id);
-            deindex_owner_position(&env, &caller, position_id);
-        } else {
-            write_position(&env, &pos);
-        }
-
-        write_pool(&env, &pool_key, &pool);
 
         env.events().publish(
             (symbol_short!("liq_rm"),),
@@ -463,7 +484,8 @@ impl AmmContract {
             pos.tokens_owed_b = 0;
         }
 
-        write_position(&env, &pos);
+        // Close a fully withdrawn position once its fees have been collected.
+        close_or_write_position(&env, &pos);
         env.events()
             .publish((symbol_short!("fee_col"),), (position_id, caller, owed_a, owed_b));
 
@@ -614,7 +636,7 @@ impl AmmContract {
     pub fn estimate_il(env: Env, position_id: u64) -> Result<i128, AmmError> {
         let pos = require_position(&env, position_id)?;
         let pool = require_pool(&env, &pos.pool_key.clone())?;
-        Ok(estimate_il_bps(&pos, &pool))
+        estimate_il_bps(&pos, &pool)
     }
 
     pub fn get_capital_efficiency(env: Env, token_a: Address, token_b: Address) -> Result<i128, AmmError> {

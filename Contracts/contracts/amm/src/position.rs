@@ -172,3 +172,36 @@ pub fn accrue_position_fees(
     position.fee_growth_inside_a_last = fee_growth_inside_a_now;
     position.fee_growth_inside_b_last = fee_growth_inside_b_now;
 }
+
+// ─── Exit helper ───────────────────────────────────────────────────────────────
+
+/// Burn `liquidity_to_remove` from `position` and persist the result.
+///
+/// Partial exits keep the position with its reduced share. A full exit only
+/// deletes the position (and removes it from the owner index) once it has no
+/// uncollected fees left; otherwise the empty position is kept so the owner
+/// can still call `collect_fees`. Returns `true` if the position was closed.
+pub fn burn_position_liquidity(
+    env: &Env,
+    position: &mut LpPosition,
+    liquidity_to_remove: i128,
+) -> Result<bool, AmmError> {
+    if liquidity_to_remove <= 0 || liquidity_to_remove > position.liquidity {
+        return Err(AmmError::InvalidAmount);
+    }
+    position.liquidity -= liquidity_to_remove;
+    Ok(close_or_write_position(env, position))
+}
+
+/// Delete `position` if it holds no liquidity and no uncollected fees,
+/// otherwise persist it. Returns `true` if the position was closed.
+pub fn close_or_write_position(env: &Env, position: &LpPosition) -> bool {
+    if position.liquidity == 0 && position.tokens_owed_a == 0 && position.tokens_owed_b == 0 {
+        delete_position(env, position.id);
+        deindex_owner_position(env, &position.owner, position.id);
+        true
+    } else {
+        write_position(env, position);
+        false
+    }
+}

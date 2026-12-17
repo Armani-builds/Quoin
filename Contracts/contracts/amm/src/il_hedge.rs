@@ -62,22 +62,27 @@ fn isqrt(n: i128) -> i128 {
 ///
 /// `entry_sqrt_price` is computed from the midpoint tick of the position at
 /// creation time (stored as `(tick_lower + tick_upper) / 2`).
-pub fn estimate_il_bps(position: &LpPosition, pool: &PoolState) -> i128 {
+///
+/// # Errors
+/// Returns [`AmmError::ZeroReserves`] instead of dividing by zero when the
+/// pool is empty (no liquidity), the current price is zero/undefined, or the
+/// entry price resolves to zero.
+pub fn estimate_il_bps(position: &LpPosition, pool: &PoolState) -> Result<i128, AmmError> {
+    if pool.liquidity <= 0 || pool.sqrt_price <= 0 {
+        return Err(AmmError::ZeroReserves);
+    }
+
     // Entry price approximated from midpoint of position's tick range
     let mid_tick = (position.tick_lower + position.tick_upper) / 2;
-    let entry_sqrt_price = match tick_to_sqrt_price(mid_tick) {
-        Ok(v) => v,
-        Err(_) => return 0,
-    };
-
-    if entry_sqrt_price == 0 {
-        return 0;
+    let entry_sqrt_price = tick_to_sqrt_price(mid_tick)?;
+    if entry_sqrt_price <= 0 {
+        return Err(AmmError::ZeroReserves);
     }
 
     // sqrt_r = sqrt(P_current / P_entry) = sqrt_P_current / sqrt_P_entry
     // Scale by SCALE to preserve precision.
     let sqrt_r_scaled = pool.sqrt_price.saturating_mul(SCALE) / entry_sqrt_price;
-    
+
     // r_scaled = (sqrt_r_scaled * sqrt_r_scaled) / SCALE
     let r_scaled = sqrt_r_scaled.saturating_mul(sqrt_r_scaled) / SCALE;
 
@@ -88,10 +93,13 @@ pub fn estimate_il_bps(position: &LpPosition, pool: &PoolState) -> i128 {
     //   il_scaled   = numerator * SCALE / denominator - SCALE
     let numerator = 2 * sqrt_r_scaled;
     let denominator = SCALE + r_scaled;
-    let il_scaled = numerator.saturating_mul(SCALE) / denominator.max(1) - SCALE;
+    if denominator <= 0 {
+        return Err(AmmError::ZeroReserves);
+    }
+    let il_scaled = numerator.saturating_mul(SCALE) / denominator - SCALE;
 
     // Convert to bps: il_scaled / SCALE * 10_000
-    il_scaled * 10_000 / SCALE
+    Ok(il_scaled * 10_000 / SCALE)
 }
 
 // ─── Hedge reserve calculation ────────────────────────────────────────────────
@@ -117,7 +125,8 @@ pub fn compute_hedge_reserve(
 }
 
 /// Compute the hedge reserve to **release** proportionally when `liquidity_removed`
-/// out of `total_liquidity` is burned.
+/// out of `total_liquidity` (the pool's total liquidity) is burned.
+/// Returns `(0, 0)` for an empty pool instead of dividing by zero.
 ///
 /// Returns `(release_a, release_b)`.
 pub fn compute_hedge_release(
@@ -125,11 +134,12 @@ pub fn compute_hedge_release(
     liquidity_removed: i128,
     total_liquidity: i128,
 ) -> (i128, i128) {
-    if total_liquidity == 0 {
+    if total_liquidity <= 0 || liquidity_removed <= 0 {
         return (0, 0);
     }
-    let frac_a = pool.il_reserve_a * liquidity_removed / total_liquidity.max(1);
-    let frac_b = pool.il_reserve_b * liquidity_removed / total_liquidity.max(1);
+    let removed = liquidity_removed.min(total_liquidity);
+    let frac_a = pool.il_reserve_a * removed / total_liquidity;
+    let frac_b = pool.il_reserve_b * removed / total_liquidity;
     (frac_a, frac_b)
 }
 
@@ -141,7 +151,7 @@ pub fn should_hedge(
     position: &LpPosition,
     pool: &PoolState,
 ) -> Result<(i128, bool), AmmError> {
-    let il = estimate_il_bps(position, pool);
+    let il = estimate_il_bps(position, pool)?;
     Ok((il, il.abs() >= HEDGE_THRESHOLD_BPS))
 }
 
